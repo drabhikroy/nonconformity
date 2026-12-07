@@ -37,8 +37,11 @@ The gate must pass before a pull request is reviewed. It runs six suites:
   empty state, out of range settings, and every method and cycle option.
 - **Contrast.** Every color pair that carries meaning is checked against WCAG
   2.2 at 4.5 to 1, in all eight theme and palette combinations.
-- **Writing sweeps.** Banned lexemes, em and en dashes, contractions, and
-  comment density.
+- **Writing sweeps.** The house writing standards (no em or en dashes, no
+  contractions, no blocked words, American spelling) across every file, plus
+  comment density. The rules live in `house-standards/`, the copy every app
+  carries, so change them in the house-standards repository; this app's
+  settings are in `standards.config.json`.
 - **DOM.** The client modules under jsdom, including the renderer and the
   local model layer against a stubbed endpoint.
 - **Live boot.** The app starts and serves its page.

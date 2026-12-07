@@ -10,6 +10,13 @@
   var PAD = { top: 18, right: 22, bottom: 44, left: 64 };
   var state = { payload: null, focus: 'all' };
 
+  /* Event titles and timestamps come from the loaded file, so they are
+     escaped before they reach the tooltip markup. */
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
   /* Shiny serializes data frames column wise over the socket. This turns
      an object of parallel arrays back into an array of row records, and
      passes real arrays straight through. */
@@ -308,7 +315,7 @@
             requestAnimationFrame(function () { mark.style.opacity = 1; });
           });
         }
-        var tipHtml = '<strong>' + ev.title + '</strong><br>' + ev.when +
+        var tipHtml = '<strong>' + escapeHtml(ev.title) + '</strong><br>' + escapeHtml(ev.when) +
           '<br>Observed ' + fmtVal(r.value) + ', expected near ' + fmtVal(r.expected);
         mark.addEventListener('mouseenter', function (e2) {
           var wrap = host.parentElement;

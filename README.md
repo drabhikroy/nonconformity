@@ -199,7 +199,8 @@ The test suite checks:
 - Detection methods against known sample events and pure noise
 - Server behavior, including how unusual settings and uploads are handled
 - Contrast and accessibility settings
-- Writing standards in code and documentation
+- Writing standards in code and documentation, from the shared copy in
+  `house-standards/`
 - Browser rendering with jsdom
 - Application startup
 

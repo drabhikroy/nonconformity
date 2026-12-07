@@ -1,4 +1,4 @@
-# Nonconformity 0.2.1
+# Nonconformity 0.2.2
 # Find where operational data breaks its own pattern.
 #
 # An open source time series review app for two audiences. An operator sees
@@ -24,7 +24,7 @@ suppressPackageStartupMessages({
 })
 
 app_name <- "Nonconformity"
-app_version <- "0.2.1"
+app_version <- "0.2.2"
 
 # Cadence inference ----
 # The median gap between stamps decides the cadence, and the cadence decides
@@ -88,7 +88,7 @@ decompose_series <- function(value, periods) {
     pos <- ((seq_len(n) - 1L) %% p) + 1L
     med_by_pos <- tibble(pos = pos, d = value - trend - seasonal) %>%
       group_by(pos) %>%
-      summarise(m = median(d), .groups = "drop")
+      summarize(m = median(d), .groups = "drop")
     layer <- med_by_pos$m[match(pos, med_by_pos$pos)]
     seasonal <- seasonal + (layer - median(layer))
   }
