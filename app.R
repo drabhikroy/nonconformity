@@ -1,1145 +1,957 @@
-# Nonconformity 0.2.2
-# Find where operational data breaks its own pattern.
+# Nonconformity: find where your data breaks its own pattern.
+# Required Notice: Copyright Abhik Roy
+# Licensed under the PolyForm Noncommercial License 1.0.0. See LICENSE.md.
+
+# app.R
+# A review tool for series of timestamped readings. The detection is
+# classical and transparent, lives in R/engine.R, and runs without this
+# file. What lives here is the wiring: the page, the review it hosts, the
+# exports, and the optional local model, which may suggest and summarize but
+# never touches a number.
 #
-# An open source time series review app for two audiences. An operator sees
-# plain charts, plain readings, and a few honest controls. A researcher sees
-# the same data with the method internals exposed: the raw scores, the choice
-# of detector, and the decomposition each one rests on.
-#
-# The detection is classical and transparent. Several methods share one event
-# schema, so the chart, the reading cards, and the optional local model all
-# stay method agnostic. A language model running on the same machine is
-# optional throughout and never changes a single number.
-#
-# License: PolyForm Noncommercial 1.0.0
+# Every script and the stylesheet are embedded into the page rather than
+# linked as separate files, because a linked file can fail to load in some
+# run environments and leave the whole interface inert. If the page renders,
+# the behavior is there.
 
-suppressPackageStartupMessages({
-  library(shiny)
-  library(dplyr)
-  library(tidyr)
-  library(purrr)
-  library(readr)
-  library(tibble)
-  library(lubridate)
-})
+library(shiny)
+suppressPackageStartupMessages(library(jsonlite))
 
-app_name <- "Nonconformity"
-app_version <- "0.2.2"
-
-# Cadence inference ----
-# The median gap between stamps decides the cadence, and the cadence decides
-# the seasonal cycle worth testing: hours repeat daily, days repeat weekly.
-
-infer_cadence <- function(stamps) {
-  gaps <- as.numeric(diff(stamps), units = "secs")
-  gaps <- gaps[gaps > 0]
-  if (length(gaps) == 0) return(list(label = "unknown", period = 0L, step = 0))
-  med <- median(gaps)
-  # Each row maps a gap band to a label and a natural cycle length.
-  bands <- tribble(
-    ~lo,      ~hi,       ~label,     ~period,
-    0,        90,        "minute",   60L,
-    90,       5400,      "hourly",   24L,
-    5400,     129600,    "daily",    7L,
-    129600,   907200,    "weekly",   52L,
-    907200,   4000000,   "monthly",  12L
-  )
-  hit <- bands %>% filter(med >= lo, med < hi)
-  if (nrow(hit) == 0) return(list(label = "irregular", period = 0L, step = med))
-  list(label = hit$label[1], period = hit$period[1], step = med)
+for (f in c("info", "engine", "samples", "formats", "prose", "appearance", "runtime",
+            "models", "setup", "show_me", "help", "start", "export")) {
+  source(file.path("R", paste0(f, ".R")))
 }
 
-# Decomposition ----
-# A running median gives the trend because medians shrug off the very
-# outliers the app is hunting, unlike a mean smoother that bends toward
-# them. Seasonal terms are per position medians of the detrended values.
+# Shiny refuses an upload over this size before it reaches R.
+options(shiny.maxRequestSize = MAX_UPLOAD_MB * 1024^2)
 
-decompose_series <- function(value, periods) {
-  n <- length(value)
-  # A cycle needs at least four full repeats before its per position
-  # medians mean anything; with fewer, the layer just memorizes noise.
-  periods <- periods[periods >= 2L & n >= 4L * periods]
-  base_p <- if (length(periods)) max(periods) else 0L
-  # The window spans whole cycles, because a window of one and a half
-  # cycles makes the median itself wobble with the phase of the cycle. It
-  # also runs four cycles wide when the data allows, since a running
-  # median absorbs any excursion longer than half its window, and an
-  # absorbed excursion is an event the app fails to show.
-  # With no usable cycle the same reasoning sets the width from the length
-  # of the series. A seven reading window would chase the noise itself,
-  # shrinking the measured wobble and swallowing any run of a few readings.
-  cap <- max(7L, floor(n / 3))
-  if (base_p == 0L) {
-    k <- min(max(25L, n %/% 20L), cap)
-  } else {
-    k <- 4L * base_p + 1L
-    if (k > cap) k <- 2L * base_p + 1L
-    if (k > cap) k <- base_p + 1L
-    if (k > cap) k <- cap
-  }
-  k <- max(7L, k)
-  if (k %% 2L == 0L) k <- k + 1L
-  trend <- as.numeric(stats::runmed(value, k, endrule = "median"))
-  seasonal <- rep(0, n)
-  # Cycles peel off one at a time: hourly operations usually carry a daily
-  # rhythm and a weekly one on top of it, and removing only the first
-  # leaves weekend steps that masquerade as level shifts.
-  for (p in periods) {
-    pos <- ((seq_len(n) - 1L) %% p) + 1L
-    med_by_pos <- tibble(pos = pos, d = value - trend - seasonal) %>%
-      group_by(pos) %>%
-      summarize(m = median(d), .groups = "drop")
-    layer <- med_by_pos$m[match(pos, med_by_pos$pos)]
-    seasonal <- seasonal + (layer - median(layer))
-  }
-  # A second trend pass runs on the deseasonalized series. Near the ends
-  # the running median falls back to tiny windows that echo the raw value,
-  # and on a raw series that echo still contains the cycle, which then
-  # gets subtracted twice and sprays false flags across both edges.
-  trend <- as.numeric(stats::runmed(value - seasonal, k, endrule = "median"))
-  remainder <- value - trend - seasonal
-  list(trend = trend, seasonal = seasonal, remainder = remainder)
+read_text <- function(path) paste(readLines(path, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+brand_icon <- read_text("icons/nonconformity-icon-mono.svg")
+
+# The page
+
+header_bar <- tags$header(class = "app-header",
+  tags$a(class = "brand", href = "#", onclick = "Nonconformity.showView('start'); return false;",
+    `aria-label` = paste(APP_NAME, "home"),
+    span(class = "brand-icon", HTML(brand_icon)),
+    span(class = "brand-text", span(class = "brand-mark", APP_NAME), span(class = "brand-tag", APP_TAG))),
+  div(class = "view-switch", role = "tablist", `aria-label` = "Views",
+    tags$button(type = "button", class = "view-btn", role = "tab", `data-view-tab` = "start",
+                `aria-selected` = "true", "Start"),
+    tags$button(type = "button", class = "view-btn", role = "tab", `data-view-tab` = "review",
+                `aria-selected` = "false", "Review")),
+  div(class = "header-spacer"),
+  # One thing the app can set up for you, then two places to look things up.
+  tags$nav(class = "header-links", `aria-label` = "App",
+    actionLink("open_models", "Local model", class = "header-link"),
+    span(class = "nav-gap", `aria-hidden` = "true"),
+    actionLink("open_help", "Help", class = "header-link"),
+    actionLink("open_settings", "Settings", class = "header-link")))
+
+# One line in the Export menu: a download link with what it gives and a
+# short note on what it is for, so the choice is made without opening Help.
+menu_item <- function(id, title, sub) {
+  downloadLink(id, span(span(title), span(class = "mi-sub", sub)))
 }
 
-# Point events ----
-# Remainders are scaled by their median absolute deviation, so the
-# sensitivity slider reads as multiples of the usual wobble. Consecutive
-# flagged rows merge into one event: short bursts are spikes or dips, and
-# longer stretches count as sustained runs.
+# The Detection panel. Its controls are static parts of the page rather than
+# rendered outputs, so changing one never rebuilds the others or loses the
+# position of a slider in mid drag. Shift caution shows only for the method
+# that reads it, so no control on screen ever does nothing.
+detect_panel <- div(id = "detect-panel", class = "detect-panel", role = "region", `aria-label` = "Detection settings",
+  div(
+    div(class = "detect-label", "Method"),
+    tags$p(class = "detect-note", "How the usual level is learned. Each method is described in Help."),
+    div(class = "method-choice",
+      radioButtons("method", NULL, selected = "resistant",
+        choiceNames = lapply(seq_len(nrow(METHODS)), function(i)
+          span(tags$strong(METHODS$label[i]), tags$br(), span(class = "hint", METHODS$blurb[i]))),
+        choiceValues = METHODS$key))),
+  div(
+    div(class = "detect-label", "Sensitivity"),
+    tags$p(class = "detect-note", "How far from the usual level a reading must sit to count, in multiples of the usual variation. Lower finds more."),
+    sliderInput("sens", NULL, min = 2, max = 8, value = 4.5, step = 0.25, width = "100%"),
+    conditionalPanel("input.method == 'resistant'",
+      div(class = "detect-label", "Shift caution"),
+      tags$p(class = "detect-note", "How much proof a lasting change of level needs. Higher asks for more."),
+      sliderInput("penalty", NULL, min = 2, max = 40, value = 10, step = 1, width = "100%")),
+    div(class = "detect-label", "Rhythm to remove"),
+    selectInput("cycle", NULL, choices = CYCLE_CHOICES, selected = "auto", width = "100%", selectize = FALSE)),
+  div(class = "detect-side", uiOutput("detect_side")))
 
-find_point_events <- function(score, min_run = 3L) {
-  # An empty result still carries the full column set, so callers that add
-  # before and after levels or bind rows never meet a missing column.
-  empty <- tibble(start = integer(0), end = integer(0), peak = integer(0),
-                  peak_score = numeric(0), mean_score = numeric(0),
-                  len = integer(0), type = character(0), direction = character(0))
-  flagged <- abs(score) >= 1
-  if (!any(flagged)) return(empty)
-  r <- rle(flagged)
-  ends <- cumsum(r$lengths)
-  starts <- ends - r$lengths + 1L
-  keep <- which(r$values)
-  map_dfr(keep, function(i) {
-    s <- starts[i]; e <- ends[i]
-    seg <- score[s:e]
-    peak_rel <- which.max(abs(seg))
-    tibble(
-      start = s, end = e,
-      peak = s + peak_rel - 1L,
-      peak_score = seg[peak_rel],
-      mean_score = mean(seg),
-      len = e - s + 1L
-    )
-  }) %>%
-    mutate(
-      type = case_when(
-        len >= min_run ~ "run",
-        peak_score > 0 ~ "spike",
-        TRUE ~ "dip"
-      ),
-      direction = if_else(mean_score > 0, "above", "below")
-    )
-}
+# The Review view. Before any data it shows a short note pointing back to
+# Start; afterward the bar, the queue, the chart, the event in focus, and
+# the known events. The queue, focus card, and progress are filled by
+# www/review.js from one message per analysis, so moving through events and
+# deciding about them never waits on the server.
+review_view <- div(class = "review",
+  div(class = "review-empty",
+    h2("Nothing to review yet"),
+    tags$p("Open a sample or a file of your own from the Start screen, and the review will be waiting here."),
+    tags$button(type = "button", class = "btn btn-primary", `data-view-tab` = "start", "Go to Start")),
+  div(class = "review-main",
+    div(class = "review-bar",
+      div(class = "source", uiOutput("source_line")),
+      div(class = "bar-actions",
+        actionButton("open_data", "Data", class = "btn"),
+        tags$button(id = "toggle-detect", type = "button", class = "btn", `aria-expanded` = "false",
+                    `aria-controls` = "detect-panel", "Detection"),
+        div(class = "menu", id = "export-menu",
+          tags$button(type = "button", class = "btn btn-primary", `aria-haspopup` = "true",
+                      `aria-expanded` = "false", "Export"),
+          div(class = "menu-list", role = "menu",
+            menu_item("dl_report", "Report", "A page to read, print, or attach"),
+            menu_item("dl_events", "Events", "One row per event, as a CSV"),
+            div(class = "menu-sep"),
+            menu_item("dl_series", "Clean series", "The readings as analyzed, as a CSV"),
+            menu_item("dl_script", "R script", "Reruns the analysis in plain R"),
+            div(class = "menu-sep"),
+            menu_item("dl_review", "Saved review", "Decisions and notes, to open later"))))),
+    detect_panel,
+    # The overview: what was found, in a sentence and a few tiles, before any
+    # single event. It is drawn by www/review.js from the same message as the
+    # queue, so it always agrees with it.
+    tags$section(id = "overview", class = "overview", `aria-label` = "What was found"),
+    div(id = "review-done", class = "done-banner", role = "status",
+      tags$strong("Every event has a decision."),
+      span("The report is ready to take."),
+      span(class = "spacer"),
+      downloadButton("dl_report_done", "Download the report", class = "btn btn-primary")),
+    div(class = "review-grid",
+      # The left column holds the lists: the queue of events and the known
+      # events. The right column holds the picture and the event in focus.
+      div(class = "review-side",
+        div(class = "pane queue", id = "queue",
+          div(class = "pane-title", span("Events")),
+          div(class = "queue-controls",
+            tags$label("Show",
+              tags$select(id = "q-filter", `aria-label` = "Which events to show",
+                tags$option(value = "all", "All"), tags$option(value = "todo", "To review"),
+                tags$option(value = "confirmed", "Confirmed"), tags$option(value = "expected", "Expected"),
+                tags$option(value = "dismissed", "Dismissed"))),
+            tags$label("Order",
+              tags$select(id = "q-sort", `aria-label` = "Order the events",
+                tags$option(value = "weight", "Largest first"), tags$option(value = "time", "In time order")))),
+          tags$ul(id = "queue-list", class = "queue-list", `aria-label` = "Events"),
+          div(class = "queue-keys", tags$kbd("J"), " ", tags$kbd("K"), " move, ", tags$kbd("C"), " ", tags$kbd("E"), " ",
+              tags$kbd("D"), " decide, ", tags$kbd("N"), " note")),
+        div(class = "pane", id = "known-card",
+          div(class = "pane-title", span("Known events")),
+          tags$ul(id = "known-list", class = "known-list"),
+          div(class = "known-actions",
+            actionButton("add_known", "Add one", class = "btn"),
+            tags$label(class = "btn file-btn", "Load a list",
+              tags$input(id = "known_file", type = "file", accept = ".csv,.tsv,.txt,.xlsx,.xls",
+                         `aria-label` = "Load known events from a file"))))),
+      div(class = "review-main-col",
+        # The chart toolbar keeps one choice in view, how much of the series
+        # to show, and tucks the layers and the save formats into menus,
+        # since they are set once and rarely touched again.
+        div(class = "pane chart-card", id = "chart-card",
+          div(class = "chart-toolbar",
+            div(class = "seg-small", role = "group", `aria-label` = "How much of the series to show",
+              tags$button(type = "button", `data-focus` = "all", `aria-pressed` = "true", "Whole series"),
+              tags$button(type = "button", `data-focus` = "event", `aria-pressed` = "false", "Around this event"),
+              tags$button(type = "button", `data-focus` = "tail", `aria-pressed` = "false", "Latest quarter")),
+            div(class = "toolbar-right",
+              div(class = "menu", id = "layers-menu",
+                tags$button(type = "button", class = "btn icon-btn", `aria-haspopup` = "true", `aria-expanded` = "false", "Layers"),
+                div(class = "menu-list", role = "group", `aria-label` = "Layers",
+                  tags$label(class = "layer", tags$input(type = "checkbox", id = "show-band", checked = NA), "Expected range"),
+                  tags$label(class = "layer", tags$input(type = "checkbox", id = "show-marks", checked = NA), "Events"),
+                  tags$label(class = "layer", tags$input(type = "checkbox", id = "show-known", checked = NA), "Known events"),
+                  tags$label(class = "layer", tags$input(type = "checkbox", id = "show-trend"), "Trend"))),
+              div(class = "menu", id = "save-menu",
+                tags$button(type = "button", class = "btn icon-btn", `aria-haspopup` = "true", `aria-expanded` = "false", "Save chart"),
+                div(class = "menu-list", role = "menu",
+                  tags$button(type = "button", `data-chart-export` = "svg", span("SVG"), span(class = "mi-sub", "For editing and print")),
+                  tags$button(type = "button", `data-chart-export` = "png", span("PNG"), span(class = "mi-sub", "For slides and documents")))))),
+          div(id = "chart-wrap", class = "chart-wrap",
+            div(id = "chart-host"),
+            div(id = "chart-tip", class = "chart-tip", `aria-hidden` = "true"),
+            div(id = "chart-live", class = "sr-live", `aria-live` = "polite")),
+          div(class = "chart-legend", `aria-hidden` = "true",
+            lapply(names(MARKER_PATHS), function(t) span(HTML(marker_svg(t, size = 13)), tools::toTitleCase(EVENT_WORDS[[t]]))))),
+        div(class = "pane", id = "focus-card", `aria-live` = "polite", div(id = "focus-body")),
+        uiOutput("model_card")))))
 
-# Level shifts ----
-# Binary segmentation on the deseasonalized series. Each candidate split is
-# the one that cuts the squared error the most, and it is kept only when
-# the gain clears a penalty scaled to the noise level, so the slider moves
-# in honest units rather than magic numbers.
-
-find_shifts <- function(x, scale, penalty, min_len) {
-  # Each accepted cut splits a segment in two, so the depth cap bounds the
-  # search at 2^8 segments. Noisy data can otherwise keep finding marginal
-  # splits far past the point where any of them describe the series.
-  max_depth <- 8L
-  out <- integer(0)
-  recurse <- function(lo, hi, depth) {
-    n <- hi - lo + 1L
-    if (n < 2L * min_len || depth > max_depth) return(invisible(NULL))
-    cuts <- seq.int(min_len, n - min_len)
-    if (length(cuts) == 0) return(invisible(NULL))
-    # Running sums score every split in one pass instead of a pass per
-    # split, which grows with the square of the length. Centering first
-    # keeps large sums from losing precision on values in the billions.
-    v <- x[lo:hi] - mean(x[lo:hi])
-    s1 <- cumsum(v); s2 <- cumsum(v^2)
-    left <- s2[cuts] - s1[cuts]^2 / cuts
-    right <- (s2[n] - s2[cuts]) - (s1[n] - s1[cuts])^2 / (n - cuts)
-    total <- s2[n] - s1[n]^2 / n
-    gains <- total - left - right
-    best <- which.max(gains)
-    threshold <- penalty * scale^2 * log(length(x))
-    if (gains[best] > threshold) {
-      cut_at <- lo + cuts[best] - 1L
-      out <<- c(out, cut_at)
-      recurse(lo, cut_at, depth + 1L)
-      recurse(cut_at + 1L, hi, depth + 1L)
-    }
-    invisible(NULL)
-  }
-  if (length(x) >= 2L * min_len && scale > 0) recurse(1L, length(x), 1L)
-  sort(out)
-}
-
-# Shared expected line ----
-# Every method rests on the same decomposition so their outputs are directly
-# comparable: a running median trend, stacked seasonal medians, and a resistant
-# scale from the remainder. Detectors receive this and disagree only about
-# what counts as a departure.
-
-build_expected <- function(df, period_choice = "auto") {
-  cad <- infer_cadence(df$stamp)
-  # Auto stacks the natural cycles for the cadence: hourly data usually
-  # carries a daily and a weekly rhythm, minute data an hourly and a daily
-  # one. Explicit choices test a single cycle.
-  periods <- switch(period_choice,
-    auto = switch(cad$label,
-      minute = c(60L, 1440L),
-      hourly = c(24L, 168L),
-      daily = 7L,
-      weekly = 52L,
-      monthly = 12L,
-      integer(0)),
-    none = integer(0),
-    day  = 24L,
-    week = 7L,
-    year = 12L,
-    integer(0)
-  )
-  parts <- decompose_series(df$value, periods)
-  n <- nrow(df)
-  scale <- stats::mad(parts$remainder)
-  if (!is.finite(scale) || scale == 0) scale <- stats::sd(parts$remainder)
-  if (!is.finite(scale) || scale == 0) scale <- 1
-  list(cad = cad, periods = periods, parts = parts, n = n, scale = scale,
-       period = if (length(periods)) periods[1] else 0L)
-}
-
-# Detector contract ----
-# Every method takes (df, ex, sens, penalty) and returns a list of events
-# (the shared schema, possibly empty), expected (fitted level per reading),
-# lo and hi (the band it judged against, per reading), and scale (one
-# representative width for the researcher panel). Methods that ignore
-# penalty still accept it so the dispatcher can call them all alike. The
-# band is per reading because a threshold that moves would otherwise leave
-# marks sitting inside their own expected range.
-
-# Method: resistant seasonal ----
-# The flagship detector. Medians resist the very outliers it hunts, binary
-# segmentation finds level shifts, and per segment offsets fold into the
-# expected line so a step never sprays false spikes after it. This is the
-# default an operator sees.
-
-detect_resistant <- function(df, ex, sens, penalty) {
-  parts <- ex$parts; n <- ex$n; scale <- ex$scale; periods <- ex$periods
-  deseason <- df$value - parts$seasonal
-  # A shift must outlast the longest removed cycle, or leftover rhythm
-  # would read as a stack of tiny steps.
-  fitted <- periods[4L * periods <= n]
-  min_len <- max(5L, if (length(fitted)) max(fitted) else 0L)
-
-  # Segmentation assumes level plus noise, so drift is removed first. A lag
-  # difference median gives a slope a genuine step cannot fool, since few
-  # pairs straddle any one step. The lag shrinks on short series rather
-  # than the estimate switching off, or a plain line looks like a step.
-  h <- min(max(min_len, floor(n / 6)), floor(n / 3))
-  slope <- if (h >= 1L) median(diff(deseason, lag = h)) / h else 0
-  # Winsorizing against a rolling median keeps single outliers from buying
-  # cuts with their squared error, while a genuine step passes through
-  # untouched because the rolling median follows it within half a window.
-  base <- deseason - slope * seq_len(n)
-  km <- min(min_len, n)
-  if (km %% 2L == 0L) km <- km + 1L
-  local_med <- if (n >= km) as.numeric(stats::runmed(base, km, endrule = "median")) else rep(median(base), n)
-  clipped <- pmin(pmax(base, local_med - 4 * scale), local_med + 4 * scale)
-  cuts <- find_shifts(clipped, scale, penalty, min_len)
-
-  # A cut only earns a card when it moves the level by at least two
-  # wobbles either side of it; long segments can buy a cut with pooled
-  # squared error even when the local step is trivial.
-  if (length(cuts) > 0) {
-    strong <- vapply(cuts, function(ct) {
-      lo <- max(1L, ct - 2L * min_len + 1L)
-      hi <- min(n, ct + 2L * min_len)
-      abs(mean(base[(ct + 1L):hi]) - mean(base[lo:ct])) >= 2 * scale
-    }, logical(1))
-    cuts <- cuts[strong]
-  }
-  # Two nearby cuts that step away and straight back are one excursion,
-  # not two regime changes. Dropping the pair lets the point scorer show
-  # the stretch as a single sustained run instead.
-  if (length(cuts) >= 2) {
-    drop <- rep(FALSE, length(cuts))
-    bnds <- c(0L, cuts, n)
-    for (j in seq_len(length(cuts) - 1L)) {
-      if (cuts[j + 1L] - cuts[j] < 2L * min_len) {
-        m_prev <- median(base[(bnds[j] + 1L):cuts[j]])
-        m_next <- median(base[(cuts[j + 1L] + 1L):bnds[j + 3L]])
-        if (abs(m_next - m_prev) < 2 * scale) drop[j] <- drop[j + 1L] <- TRUE
-      }
-    }
-    cuts <- cuts[!drop]
-  }
-
-  shifts <- map_dfr(cuts, function(ct) {
-    lo <- max(1L, ct - min_len * 2L + 1L)
-    hi <- min(nrow(df), ct + min_len * 2L)
-    before <- mean(deseason[lo:ct])
-    after <- mean(deseason[(ct + 1L):hi])
-    tibble(
-      start = ct, end = ct + 1L, peak = ct,
-      peak_score = (after - before) / scale,
-      mean_score = (after - before) / scale,
-      len = 1L,
-      type = "shift",
-      direction = if_else(after > before, "above", "below"),
-      before_level = before, after_level = after
-    )
-  })
-
-  # The running median lags a genuine step, and that lag would spray false
-  # spikes right after every shift. Folding a per segment offset into the
-  # expected line absorbs both the step and the lag before points are
-  # scored.
-  bounds <- c(0L, cuts, n)
-  step <- rep(0, n)
-  for (b in seq_len(length(bounds) - 1L)) {
-    seg <- (bounds[b] + 1L):bounds[b + 1L]
-    step[seg] <- median(df$value[seg] - parts$seasonal[seg] - parts$trend[seg])
-  }
-  remainder <- df$value - parts$trend - parts$seasonal - step
-  scale2 <- stats::mad(remainder)
-  if (!is.finite(scale2) || scale2 == 0) scale2 <- stats::sd(remainder)
-  if (!is.finite(scale2) || scale2 == 0) scale2 <- 1
-  score <- remainder / (scale2 * sens)
-  points <- find_point_events(score)
-  # Right at a cut the expected level pivots, so a residual there says
-  # more about boundary placement than about the data. Points hugging a
-  # cut are dropped rather than shown as their own events.
-  if (nrow(points) > 0 && length(cuts) > 0) {
-    near_cut <- map_lgl(points$peak, function(p) any(abs(p - cuts) <= 2L))
-    points <- points[!near_cut, ]
-  }
-
-  events <- bind_rows(
-    points %>% mutate(before_level = NA_real_, after_level = NA_real_),
-    shifts
-  )
-  expected <- parts$trend + parts$seasonal + step
-  list(events = events, expected = expected, scale = scale2,
-       lo = expected - sens * scale2, hi = expected + sens * scale2)
-}
-
-# Method: rolling z-score ----
-# A familiar operator method, made resistant: the expected level is a
-# trailing median and the spread a trailing median absolute deviation. It
-# reacts fast to sudden spikes and makes no seasonal assumption, so on
-# rhythmic data it sees little, which is the contrast it is offered for.
-
-detect_rolling_z <- function(df, ex, sens, penalty) {
-  n <- ex$n
-  # Sixty readings is the window floor. A spread from a dozen points swings
-  # so much that pure noise crosses the default threshold about once in a
-  # hundred readings. Short files fall back to a quarter of their length.
-  w <- max(60L, 2L * ex$period)
-  w <- max(5L, min(w, floor(n / 4)))
-  center <- numeric(n); spread <- numeric(n)
-  # Trailing only, since a live feed cannot borrow from the future, and
-  # resistant, so a spike cannot inflate its own baseline and hide itself.
-  for (i in seq_len(n)) {
-    lo <- max(1L, i - w)
-    seg <- df$value[lo:max(lo, i - 1L)]
-    center[i] <- median(seg)
-    spread[i] <- stats::mad(seg)
-  }
-  spread[!is.finite(spread) | spread == 0] <- ex$scale
-  z <- (df$value - center) / spread
-  lo <- center - sens * spread
-  hi <- center + sens * spread
-  if (n > w) {
-    # The first window has too little history for a trustworthy baseline,
-    # so nothing there is judged. The band widens to take in whatever was
-    # observed, rather than drawing a verdict the method declined to give.
-    warm <- seq_len(w)
-    z[warm] <- 0
-    lo[warm] <- pmin(lo[warm], df$value[warm])
-    hi[warm] <- pmax(hi[warm], df$value[warm])
-  }
-  points <- find_point_events(z / sens)
-  # The threshold moves with the trailing spread, so the band has to move
-  # with it too. Reporting a single averaged width here would draw a band
-  # that disagreed with the marks sitting on top of it.
-  list(events = points %>% mutate(before_level = NA_real_, after_level = NA_real_),
-       expected = center, scale = median(spread), lo = lo, hi = hi)
-}
-
-# Method: STL remainder ----
-# Seasonal and trend decomposition by loess, from base R stats::stl, the
-# approach popularized for operational data by the anomalize package. The
-# remainder is judged against a spread taken from its interquartile range.
-# It needs a defined cycle, so it falls back to the resistant method when
-# none applies.
-
-detect_stl <- function(df, ex, sens, penalty) {
-  p <- ex$period
-  if (p < 2L || ex$n < 2L * p) return(detect_resistant(df, ex, sens, penalty))
-  ts_obj <- stats::ts(df$value, frequency = p)
-  fit <- tryCatch(stats::stl(ts_obj, s.window = "periodic", robust = TRUE),
-                  error = function(e) NULL)
-  if (is.null(fit)) return(detect_resistant(df, ex, sens, penalty))
-  comps <- as.data.frame(fit$time.series)
-  remainder <- comps$remainder
-  # The interquartile range resists outliers, and dividing by 1.349 puts it
-  # on the standard deviation scale the other methods use, so the slider
-  # means the same thing for all of them.
-  qs <- unname(stats::quantile(remainder, c(0.25, 0.75)))
-  wobble <- (qs[2] - qs[1]) / 1.349
-  if (!is.finite(wobble) || wobble == 0) wobble <- ex$scale
-  points <- find_point_events(remainder / (wobble * sens))
-  expected <- comps$trend + comps$seasonal
-  list(events = points %>% mutate(before_level = NA_real_, after_level = NA_real_),
-       expected = expected, scale = wobble,
-       lo = expected - sens * wobble, hi = expected + sens * wobble)
-}
-
-# Method registry ----
-# One place names every method, its audience, and the function that runs it,
-# so the UI and the dispatcher never drift apart.
-
-method_registry <- tibble::tribble(
-  ~key,        ~label,                ~audience,     ~fn,                 ~uses_penalty,
-  "resistant", "Resistant seasonal",  "operator",    "detect_resistant",     TRUE,
-  "rolling_z", "Rolling z-score",     "operator",    "detect_rolling_z",  FALSE,
-  "stl",       "STL remainder",       "researcher",  "detect_stl",        FALSE
-)
-
-# Only segmentation based methods read the shift penalty, so the control
-# that sets it is shown for those and hidden for the rest. Deriving the
-# condition here keeps the panel honest when a method is added later.
-penalty_condition <- paste(
-  sprintf("input.method == '%s'", method_registry$key[method_registry$uses_penalty]),
-  collapse = " || ")
-
-# Full analysis ----
-# The dispatcher builds the shared expected line, runs the chosen detector,
-# then decorates and ranks its events into the one schema every downstream
-# piece reads.
-
-analyze_series <- function(df, sens = 4.5, penalty = 10, period_choice = "auto",
-                           method = "resistant") {
-  df <- df %>% arrange(stamp) %>% distinct(stamp, .keep_all = TRUE)
-  # An unrecognized key falls back rather than failing, but it falls back
-  # completely: reporting the requested name beside results the default
-  # produced would misdescribe the run.
-  if (!method %in% method_registry$key) method <- "resistant"
-  spec <- method_registry[method_registry$key == method, ]
-
-  ex <- build_expected(df, period_choice)
-  out <- get(spec$fn)(df, ex, sens, penalty)
-
-  events <- out$events
-  if (nrow(events) > 0) {
-    events <- events %>%
-      mutate(
-        weight = if_else(type == "shift",
-                         abs(peak_score) * 2,
-                         abs(peak_score) * sens * sqrt(len)),
-        id = paste0("ev", row_number())
-      ) %>%
-      arrange(start)
-  }
-
-  # Each detector reports the band it actually judged against. A band built
-  # from one averaged width would contradict its own marks wherever the
-  # threshold moves from reading to reading.
-  series <- df %>%
-    mutate(
-      trend = ex$parts$trend,
-      expected = out$expected,
-      lo = out$lo,
-      hi = out$hi
-    )
-
-  season_share <- if (ex$period >= 2L && var(df$value) > 0) {
-    round(var(ex$parts$seasonal) / var(df$value), 3)
-  } else 0
-
-  list(
-    series = series,
-    events = events,
-    meta = list(
-      n = nrow(df),
-      from = min(df$stamp), to = max(df$stamp),
-      cadence = ex$cad$label,
-      period = ex$period,
-      scale = out$scale,
-      sens = sens,
-      method = method,
-      method_label = spec$label,
-      season_share = season_share
-    )
-  )
-}
-
-# Reading engine ----
-# Deterministic prose built from the numbers alone, so the app reads the
-# same with or without a local model. The model, when present, only adds a
-# labeled note under this text.
-
-fmt_stamp <- function(x, cadence) {
-  if (cadence %in% c("minute", "hourly")) format(x, "%b %d, %H:%M")
-  else format(x, "%b %d, %Y")
-}
-
-fmt_num <- function(x) {
-  if (!is.finite(x)) return("?")
-  # Format "f" with no decimals rather than "d", which casts to a 32 bit
-  # integer and turns byte counts or amounts in cents past 2.1 billion into
-  # NA. Past a trillion, digit groups stop being readable and scientific
-  # notation says more.
-  if (abs(x) >= 1e12) formatC(x, format = "g", digits = 4)
-  else if (abs(x) >= 1000) formatC(x, format = "f", digits = 0, big.mark = ",")
-  else formatC(x, format = "g", digits = 4)
-}
-
-# Multiples of the usual wobble keep one decimal while they are small
-# enough to read, and switch to the same number style as everything else
-# once a reading is so extreme that a decimal adds nothing.
-fmt_mult <- function(x) {
-  if (!is.finite(x)) return("?")
-  if (x >= 1000) fmt_num(x) else sprintf("%.1f", x)
-}
-
-# The summary sentence opens with a noun phrase whose first word changes
-# with the data, so the article has to follow it: an hourly series, a daily
-# series, an unknown cadence.
-with_article <- function(word) {
-  paste(if (grepl("^[aeiou]|^hour", word, ignore.case = TRUE)) "an" else "a", word)
-}
-
-plural <- function(n, one, many = paste0(one, "s")) {
-  sprintf("%s %s", formatC(n, big.mark = ","), if (n == 1) one else many)
-}
-
-event_title <- function(type, direction) {
-  switch(type,
-    spike = "Spike",
-    dip = "Dip",
-    run = if (direction == "above") "Sustained high stretch" else "Sustained low stretch",
-    shift = if (direction == "above") "Level shift up" else "Level shift down"
-  )
-}
-
-event_prose <- function(ev, series, meta) {
-  at <- fmt_stamp(series$stamp[ev$peak], meta$cadence)
-  obs <- series$value[ev$peak]
-  exp <- series$expected[ev$peak]
-  mult <- abs(ev$peak_score) * (if (ev$type == "shift") 1 else meta$sens)
-  if (ev$type %in% c("spike", "dip")) {
-    dir_word <- if (ev$type == "spike") "above" else "below"
-    sprintf(
-      paste0("At %s the value reached %s while the expected level was near %s, ",
-             "about %s times the usual wobble %s it. Single point departures ",
-             "like this often trace back to one discrete cause."),
-      at, fmt_num(obs), fmt_num(exp), fmt_mult(mult), dir_word)
-  } else if (ev$type == "run") {
-    from <- fmt_stamp(series$stamp[ev$start], meta$cadence)
-    to <- fmt_stamp(series$stamp[ev$end], meta$cadence)
-    sprintf(
-      paste0("From %s to %s the series stayed %s its expected range for %d ",
-             "readings in a row, peaking at about %s times the usual wobble. ",
-             "A stretch this long points to a condition that persisted rather ",
-             "than a one off blip."),
-      from, to, ev$direction, ev$len, fmt_mult(mult))
-  } else {
-    sprintf(
-      paste0("Around %s the typical level moved from about %s to about %s and ",
-             "stayed there. The change equals %s times the usual wobble, and ",
-             "a step that holds usually means something structural changed, such ",
-             "as a deploy, a price change, or a policy taking effect."),
-      at, fmt_num(ev$before_level), fmt_num(ev$after_level), fmt_mult(mult))
-  }
-}
-
-overall_prose <- function(res) {
-  m <- res$meta
-  ev <- res$events
-  span <- sprintf("%s to %s", fmt_stamp(m$from, m$cadence), fmt_stamp(m$to, m$cadence))
-  season_bit <- if (m$period >= 2L && m$season_share >= 0.05) {
-    sprintf(" A repeating cycle explains about %d percent of the movement.",
-            round(m$season_share * 100))
-  } else ""
-  if (is.null(ev) || nrow(ev) == 0) {
-    return(sprintf(
-      paste0("This is %s series of %s from %s. Nothing crossed the ",
-             "current sensitivity line.%s Lower the sensitivity to look closer."),
-      with_article(m$cadence), plural(m$n, "reading"), span, season_bit))
-  }
-  counts <- ev %>% count(type)
-  label_for <- c(spike = "spike", dip = "dip", run = "sustained stretch", shift = "level shift")
-  bits <- counts %>%
-    mutate(word = label_for[type],
-           text = sprintf("%d %s%s", n, word, if_else(n > 1, "s", ""))) %>%
-    pull(text)
-  listing <- if (length(bits) == 1) bits else
-    paste(paste(bits[-length(bits)], collapse = ", "), "and", bits[length(bits)])
-  sprintf(
-    paste0("This is %s series of %s from %s.%s The current settings ",
-           "surface %s. Cards below rank them by weight, and each marker on the ",
-           "chart matches one card."),
-    with_article(m$cadence), plural(m$n, "reading"), span, season_bit, listing)
-}
-
-# Sample data ----
-# Three worked datasets with story beats planted at known places, so the
-# walkthrough can point at real events and the tests can assert on them.
-
-sample_server_load <- function() {
-  hours <- seq(ymd_h("2026-05-04 00"), by = "hour", length.out = 24 * 42)
-  base <- crossing(day = 0:41, hour = 0:23) %>%
-    mutate(
-      weekday = wday(hours[day * 24 + hour + 1], week_start = 1),
-      daily = 120 * sin((hour - 6) / 24 * 2 * pi) + 130,
-      weekly = if_else(weekday >= 6, -60, 25),
-      value = 240 + daily + weekly
-    ) %>%
-    pull(value)
-  set.seed(42)
-  value <- base + rnorm(length(base), 0, 14)
-  value[300] <- value[300] + 260          # traffic surge, one hour
-  value[520:526] <- value[520:526] - 190  # outage, seven hours
-  value[720:length(value)] <- value[720:length(value)] + 90  # capacity added
-  tibble(stamp = hours, value = round(value, 1))
-}
-
-sample_transactions <- function() {
-  days <- seq(ymd("2024-07-01"), by = "day", length.out = 730)
-  set.seed(7)
-  weekday_lift <- c(1.0, 1.05, 1.05, 1.08, 1.25, 1.35, 0.8)
-  value <- tibble(stamp = days) %>%
-    mutate(
-      i = row_number(),
-      trend = 1800 + i * 1.1,
-      wd = weekday_lift[wday(stamp, week_start = 1)],
-      value = trend * wd + rnorm(n(), 0, 90)
-    ) %>%
-    pull(value)
-  value[178] <- value[178] * 0.35    # payment processor outage
-  value[365:730] <- value[365:730] + 420  # second market opened
-  value[540] <- value[540] * 1.8     # promotion day
-  tibble(stamp = days, value = round(value, 2))
-}
-
-sample_sensor <- function() {
-  stamps <- seq(ymd_h("2026-06-01 00"), by = "hour", length.out = 24 * 21)
-  set.seed(11)
-  value <- tibble(stamp = stamps) %>%
-    mutate(
-      hour = hour(stamp),
-      daily = 4.5 * sin((hour - 4) / 24 * 2 * pi),
-      value = 21.5 + daily + rnorm(n(), 0, 0.5)
-    ) %>%
-    pull(value)
-  value[200:230] <- value[200:230] + 6.5  # cooling fault, sustained rise
-  value[400] <- value[400] - 9            # sensor glitch, one reading
-  tibble(stamp = stamps, value = round(value, 2))
-}
-
-# Upload parsing ----
-# The reader accepts a stamp column and a value column under several common
-# names, and reports a plain reason when the shape does not fit.
-
-parse_upload <- function(path) {
-  raw <- tryCatch(read_csv(path, show_col_types = FALSE),
-                  error = function(e) NULL)
-  if (is.null(raw) || nrow(raw) < 10) {
-    return(list(ok = FALSE, why = "The file could not be read as CSV or has fewer than ten rows."))
-  }
-  stamp_names <- c("stamp", "timestamp", "time", "date", "datetime", "ds")
-  value_names <- c("value", "y", "count", "load", "amount", "measure")
-  sn <- intersect(tolower(names(raw)), stamp_names)
-  vn <- intersect(tolower(names(raw)), value_names)
-  names(raw) <- tolower(names(raw))
-  if (length(sn) == 0 || length(vn) == 0) {
-    # Fall back to first parseable column plus first numeric column.
-    sn <- names(raw)[map_lgl(raw, ~ !all(is.na(suppressWarnings(parse_datetime(as.character(.x))))) ||
-                               !all(is.na(suppressWarnings(parse_date(as.character(.x))))))][1]
-    vn <- names(raw)[map_lgl(raw, is.numeric)][1]
-  } else {
-    sn <- sn[1]; vn <- vn[1]
-  }
-  if (is.na(sn) || is.na(vn) || is.null(sn) || is.null(vn)) {
-    return(list(ok = FALSE, why = "No timestamp column and numeric value column pair was found."))
-  }
-  stamp <- suppressWarnings(parse_datetime(as.character(raw[[sn]])))
-  if (all(is.na(stamp))) stamp <- suppressWarnings(as_datetime(parse_date(as.character(raw[[sn]]))))
-  df <- tibble(stamp = stamp, value = as.numeric(raw[[vn]])) %>%
-    filter(!is.na(stamp), is.finite(value))
-  if (nrow(df) < 10) {
-    return(list(ok = FALSE, why = "Fewer than ten rows had both a readable timestamp and a numeric value."))
-  }
-  # Repeated timestamps keep their first reading. Dropping rows quietly
-  # could halve a file without anyone noticing, so the person is told how
-  # many went, and the ten reading floor applies to what remains.
-  n_before <- nrow(df)
-  df <- df %>% distinct(stamp, .keep_all = TRUE)
-  dropped <- n_before - nrow(df)
-  if (nrow(df) < 10) {
-    return(list(ok = FALSE, why = sprintf(
-      "Only %d distinct timestamps were found. Each reading needs its own timestamp, and at least ten are needed.",
-      nrow(df))))
-  }
-  note <- if (dropped > 0) sprintf(
-    "%s shared a timestamp with an earlier row and %s left out. The first reading at each timestamp was kept.",
-    plural(dropped, "row"), if (dropped == 1) "was" else "were") else NULL
-  list(ok = TRUE, df = df, note = note)
-}
-
-# UI ----
-
-marker_glyph <- function(type, size = 16) {
-  # Small inline SVG glyphs mirror the chart markers so the legend, the
-  # cards, and the map all speak the same shape language.
-  h <- size / 2
-  shape <- switch(type,
-    spike = sprintf("<polygon points='%s,1 %s,%s 1,%s' />", h, size - 1, size - 1, size - 1),
-    dip = sprintf("<polygon points='1,1 %s,1 %s,%s' />", size - 1, h, size - 1),
-    run = sprintf("<rect x='1' y='%s' width='%s' height='%s' rx='2' />", h - 3, size - 2, 7),
-    shift = sprintf("<polygon points='%s,1 %s,%s %s,%s 1,%s' />", h, size - 1, h, h, size - 1, h)
-  )
-  HTML(sprintf(
-    "<svg class='event-glyph' width='%d' height='%d' viewBox='0 0 %d %d' aria-hidden='true' style='fill: var(--%s)'>%s</svg>",
-    size, size, size, size, type, shape))
-}
-
+# Bootstrap 5 through bslib, the same base as the other apps in the portfolio,
+# with every color it brings replaced by the tokens in www/app.css. The
+# small style line after the stylesheet swaps the empty Review note for the
+# review once data has arrived.
 ui <- fluidPage(
+  theme = bslib::bs_theme(version = 5),
+  title = APP_NAME,
+  lang = "en",
   tags$head(
-    tags$meta(charset = "utf-8"),
     tags$meta(name = "viewport", content = "width=device-width, initial-scale=1"),
-    tags$title("Nonconformity"),
-    tags$link(rel = "stylesheet", href = "styles.css"),
-    tags$script(src = "ui.js"),
-    tags$script(src = "chart.js"),
-    tags$script(src = "walkthrough.js"),
-    tags$script(src = "model.js")
-  ),
-  tags$header(class = "app-header",
-    div(class = "brand",
-      HTML("<svg width='34' height='34' viewBox='0 0 34 34' aria-hidden='true'>
-        <path d='M2 22 L8 22 L11 10 L15 28 L19 6 L22 22 L32 22'
-              fill='none' stroke='var(--accent)' stroke-width='2.5'
-              stroke-linecap='round' stroke-linejoin='round'/></svg>"),
-      div(
-        div(class = "brand-name", "Nonconformity"),
-        div(class = "brand-tag", "Find where operational data breaks its own pattern.")
-      )
-    ),
-    div(class = "header-controls",
-      # The persona switch reshapes the whole app between a plain operator
-      # view and a researcher view that exposes the method internals.
-      div(class = "seg-group", role = "group", `aria-label` = "View",
-        tags$button(class = "seg-btn persona-btn", type = "button",
-                    `data-persona` = "operator", `aria-pressed` = "true", "Operator"),
-        tags$button(class = "seg-btn persona-btn", type = "button",
-                    `data-persona` = "researcher", `aria-pressed` = "false", "Researcher")
-      ),
-      tags$button(id = "tour-open", class = "btn-ghost", type = "button", "Walkthrough"),
-      actionButton("data_guide", "Data guide", class = "btn-ghost"),
-      actionButton("model_guide", "Local model", class = "btn-ghost"),
-      div(class = "seg-group", role = "group", `aria-label` = "Color vision palette",
-        tags$button(class = "seg-btn", type = "button", `data-palette` = "standard", "Standard"),
-        tags$button(class = "seg-btn", type = "button", `data-palette` = "cb-deutan", "Deutan"),
-        tags$button(class = "seg-btn", type = "button", `data-palette` = "cb-tritan", "Tritan"),
-        tags$button(class = "seg-btn", type = "button", `data-palette` = "cb-mono", "Mono")
-      ),
-      tags$button(id = "theme-toggle", class = "btn-ghost", type = "button", "Light mode")
-    )
-  ),
-  div(class = "layout",
-    div(
-      div(class = "panel-card",
-        h2("Your data"),
-        p(class = "hint", "A CSV with one timestamp column and one numeric value column."),
-        div(class = "upload-zone", id = "drop-zone",
-          fileInput("upload", label = NULL, accept = c(".csv"), width = "100%"),
-          p("Drop a CSV here or browse. Nothing leaves your computer.")
-        ),
-        downloadLink("template_csv", "Download a template CSV"),
-        h3("Or open a sample"),
-        actionButton("s_server", label = HTML(
-          "<span class='sample-title'>Server load</span>
-           <span class='sample-sub'>Hourly, six weeks, one outage and one deploy</span>"),
-          class = "sample-btn"),
-        actionButton("s_transactions", label = HTML(
-          "<span class='sample-title'>Daily transactions</span>
-           <span class='sample-sub'>Two years, weekly rhythm, one big step up</span>"),
-          class = "sample-btn"),
-        actionButton("s_sensor", label = HTML(
-          "<span class='sample-title'>Room temperature</span>
-           <span class='sample-sub'>Three weeks, one cooling fault, one glitch</span>"),
-          class = "sample-btn")
-      ),
-      div(class = "panel-card",
-        h2("Detection settings"),
-        div(class = "form-group",
-          tags$label(`for` = "method", "Method"),
-          p(class = "hint", "How departures are judged. Resistant seasonal is the default and suits data with a daily or weekly rhythm."),
-          uiOutput("method_choices")
-        ),
-        div(class = "form-group",
-          tags$label(`for` = "sens", "Sensitivity"),
-          p(class = "hint", "How far a reading must sit from its expected level, in multiples of the usual wobble. Lower catches more."),
-          sliderInput("sens", label = NULL, min = 2, max = 6, value = 4.5, step = 0.25, width = "100%")
-        ),
-        conditionalPanel(condition = penalty_condition,
-          div(class = "form-group",
-            tags$label(`for` = "penalty", "Shift caution"),
-            p(class = "hint", "How much proof a lasting level change needs before it counts. Higher demands more."),
-            sliderInput("penalty", label = NULL, min = 2, max = 30, value = 10, step = 1, width = "100%")
-          )
-        ),
-        div(class = "form-group",
-          tags$label(`for` = "period_choice", "Repeating cycle"),
-          p(class = "hint", "Auto reads the cadence and tests the natural cycle. Pick None for data with no rhythm."),
-          selectInput("period_choice", label = NULL, width = "100%",
-            choices = c("Auto" = "auto", "None" = "none",
-                        "Daily cycle for hourly data" = "day",
-                        "Weekly cycle for daily data" = "week",
-                        "Yearly cycle for monthly data" = "year"))
-        )
-      ),
-      # The local model card holds more than per event notes. Beyond the per
-      # card notes it can triage the whole run and answer questions about
-      # the loaded series in a chat, all on the same machine.
-      div(class = "panel-card",
-        h2("Local model"),
-        p(class = "hint", "Optional and fully local. It reads the analysis, not your raw series, and never changes a number."),
-        div(class = "form-group",
-          tags$label(`for` = "ollama-url", "Ollama address"),
-          tags$input(id = "ollama-url", type = "text", value = "http://localhost:11434")
-        ),
-        tags$button(id = "model-check", class = "btn-ghost", type = "button", "Check connection"),
-        tags$div(id = "model-status", class = "hint", role = "status", "Not checked yet."),
-        tags$select(id = "model-pick", `aria-label` = "Model choice", style = "display:none;"),
-        div(id = "model-actions", style = "display:none;",
-          tags$button(id = "model-triage", class = "btn-solid", type = "button",
-                      style = "margin-top:10px;", "Summarize this run"),
-          tags$button(id = "model-notes", class = "btn-ghost", type = "button",
-                      style = "margin-top:10px;", "Add a note to each event"),
-          tags$button(id = "model-incident", class = "btn-ghost", type = "button",
-                      style = "margin-top:10px;", "Draft an incident writeup")
-        )
-      )
-    ),
-    div(
-      div(class = "panel-card chart-card",
-        h2("The series"),
-        htmlOutput("summary_line"),
-        div(class = "chart-toolbar",
-          tags$label(class = "toggle", tags$input(type = "checkbox", id = "show-band", checked = "checked"), "Expected range"),
-          tags$label(class = "toggle", tags$input(type = "checkbox", id = "show-trend", checked = "checked"), "Trend"),
-          tags$label(class = "toggle", tags$input(type = "checkbox", id = "show-marks", checked = "checked"), "Event markers"),
-          div(style = "margin-left:auto;",
-            tags$label(class = "control-label", `for` = "focus-window", "Focus"),
-            tags$select(id = "focus-window", `aria-label` = "Focus window", style = "min-width: 170px; margin-left: 8px;",
-              tags$option(value = "all", "Whole series"),
-              tags$option(value = "biggest", "Around the biggest event"),
-              tags$option(value = "tail", "Most recent quarter")
-            )
-          )
-        ),
-        div(class = "chart-wrap",
-          div(id = "chart-host"),
-          div(id = "chart-tip", class = "chart-tip"),
-          div(id = "chart-live", class = "sr-live", `aria-live` = "polite")
-        ),
-        p(class = "hint", "Tab reaches the first marker. Arrow keys move between events. Each marker announces its card.")
-      ),
-      # The triage summary and the chat panel are model features, hidden
-      # until a model produces something, so the app is whole without one.
-      div(class = "panel-card model-summary-card", id = "triage-card", style = "display:none;",
-        h2(id = "triage-title", "Model summary of this run"),
-        div(id = "triage-body", class = "event-text")
-      ),
-      div(class = "panel-card", id = "chat-card", style = "display:none;",
-        h2("Ask about this data"),
-        p(class = "hint", "The model sees the analysis summary and the event list, not the raw readings. Answers are model output and worth the same skepticism."),
-        div(id = "chat-log", class = "chat-log", `aria-live` = "polite"),
-        div(class = "chat-row",
-          tags$input(id = "chat-input", type = "text",
-                     placeholder = "For example, which event looks most serious and why?",
-                     `aria-label` = "Question about this data"),
-          tags$button(id = "chat-send", class = "btn-solid", type = "button", "Ask")
-        )
-      ),
-      div(class = "panel-card",
-        h2("What stands out"),
-        p(class = "hint", "One card per event, heaviest first. Click a card chip to light up its marker."),
-        uiOutput("reading_cards")
-      ),
-      # The researcher panel is empty markup until the persona switch reveals
-      # it, and it renders the method internals for the current run.
-      div(class = "panel-card researcher-only", id = "researcher-panel",
-        h2("Method detail"),
-        p(class = "hint", "The internals behind this run, for checking the method rather than the data."),
-        htmlOutput("method_detail"),
-        h3("Event scores"),
-        div(class = "table-scroll", tableOutput("score_table")),
-        h3("Reproduce this call"),
-        tags$pre(id = "repro-code", class = "repro-code", textOutput("repro_call", inline = TRUE))
-      )
-    )
-  ),
-  tags$footer(style = "padding: 8px 22px 20px; color: var(--muted); font-size: 12.5px;",
-    HTML(paste0(
-          app_name, " ", app_version, ". Built with ",
-          '<a href="https://www.r-project.org" target="_blank" ',
-          'rel="noopener">R</a> and ',
-          '<a href="https://shiny.posit.co" target="_blank" ',
-          'rel="noopener">Shiny</a>. Copyright Abhik Roy, released under the ',
-          '<a href="https://polyformproject.org/licenses/noncommercial/1.0.0" ',
-          'target="_blank" rel="noopener">PolyForm Noncommercial ',
-          "License 1.0.0</a>."))
-  )
-)
+    tags$meta(name = "color-scheme", content = "dark light"),
+    # No favicon is requested; the mark does not survive at that size.
+    tags$link(rel = "icon", href = "data:,"),
+    tags$style(HTML(read_text("www/app.css"))),
+    tags$style(HTML("body:not(.has-data) .review-main{display:none}body.has-data .review-empty{display:none}")),
+    show_me_script(),
+    tags$script(HTML(read_text("www/ui.js"))),
+    tags$script(HTML(read_text("www/chart.js"))),
+    tags$script(HTML(read_text("www/review.js"))),
+    tags$script(HTML(read_text("www/tour.js"))),
+    tags$script(HTML(read_text("www/guide.js")))),
+  header_bar,
+  tags$main(id = "main",
+    div(class = "view is-on", `data-view` = "start", start_view()),
+    div(class = "view", `data-view` = "review", review_view)),
+  tags$footer(class = "app-foot",
+    paste0(APP_NAME, " ", APP_VERSION, ". Copyright 2026 Abhik Roy, released under the PolyForm Noncommercial License 1.0.0.")))
 
-# Server ----
+# The server
 
 server <- function(input, output, session) {
-  `%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
-  dataset <- reactiveVal(NULL)
-  source_name <- reactiveVal("")
 
-  observeEvent(input$s_server, {
-    dataset(sample_server_load()); source_name("Server load sample")
-  })
-  observeEvent(input$s_transactions, {
-    dataset(sample_transactions()); source_name("Daily transactions sample")
-  })
-  observeEvent(input$s_sensor, {
-    dataset(sample_sensor()); source_name("Room temperature sample")
+  prefs <- read_prefs()
+  pref_url <- reactiveVal(prefs$ollama_url)
+  pref_model <- reactiveVal(prefs$ollama_model)
+
+  # One place holds everything the session knows about the review.
+  rv <- reactiveValues(table = NULL, file_name = NULL, guess = NULL, df = NULL,
+                       source = NULL, columns = NULL, check = NULL, known = empty_known(),
+                       decisions = list(), model_notes = list(), pending = NULL,
+                       model_summary = NULL, chat = list(), focus = NULL)
+
+  # Settings arrive over the socket, which can carry values no control could
+  # produce, so each is held to its range or its list before use.
+  clamp <- function(x, lo, hi, fallback) {
+    x <- suppressWarnings(as.numeric(x))
+    if (length(x) != 1 || !is.finite(x)) fallback else min(max(x, lo), hi)
+  }
+  settings <- reactive(list(
+    method = if (isTRUE(input$method %in% METHODS$key)) input$method else "resistant",
+    sens = clamp(input$sens, 2, 8, 4.5),
+    penalty = clamp(input$penalty, 2, 40, 10),
+    cycle = if (isTRUE(input$cycle %in% CYCLE_CHOICES)) input$cycle else "auto"))
+
+  file_base <- reactive({
+    nm <- rv$source$name %||% "nonconformity"
+    base <- tolower(gsub("[^A-Za-z0-9]+", "-", tools::file_path_sans_ext(nm)))
+    base <- substr(gsub("^-+|-+$", "", base), 1, 40)
+    if (!nzchar(base)) "nonconformity" else base
   })
 
-  observeEvent(input$upload, {
-    parsed <- parse_upload(input$upload$datapath)
-    if (!parsed$ok) {
-      showModal(modalDialog(title = "That file did not fit",
-        p(parsed$why),
-        p("The data guide under the header explains the expected shape and offers a template."),
-        easyClose = TRUE, footer = modalButton("Close")))
+  # Starting a series replaces the review. Decisions and notes belong to one
+  # series, so they are cleared, unless the same file is being opened again
+  # with different columns or rules, when they are kept.
+  start_series <- function(df, source, columns = NULL, check = NULL, known = NULL, keep = FALSE) {
+    rv$df <- df; rv$source <- source; rv$columns <- columns; rv$check <- check
+    if (!keep) {
+      rv$decisions <- list(); rv$model_notes <- list(); rv$model_summary <- NULL; rv$chat <- list()
+      rv$known <- if (is.null(known)) empty_known() else known
+    }
+    session$sendCustomMessage("show-view", "review")
+  }
+
+  # Samples ----
+  observeEvent(input$sample, {
+    key <- input$sample
+    if (!is.character(key) || length(key) != 1 || !key %in% names(SAMPLES)) return(NULL)
+    s <- SAMPLES[[key]]
+    rv$table <- NULL
+    start_series(s$make(), list(kind = "sample", sample = key, name = s$title), known = s$known)
+  })
+
+  # A file of one's own ----
+  observeEvent(input$file, {
+    f <- input$file
+    rt <- read_table_file(f$datapath, f$name)
+    if (!isTRUE(rt$ok)) {
+      showModal(modalDialog(title = "That file could not be used", rt$why, easyClose = TRUE,
+                            footer = modalButton("Close")))
+      return(NULL)
+    }
+    rv$table <- rt$df; rv$file_name <- f$name; rv$guess <- guess_columns(rt$df)
+    show_data_modal()
+  })
+
+  # The data dialog. The app guesses which columns hold the times and the
+  # readings, and the reader confirms, because a wrong guess silently
+  # analyzed would be worse than one more click. The preview below the
+  # choices shows exactly what will be read before anything is analyzed.
+  show_data_modal <- function() {
+    tb <- rv$table
+    if (is.null(tb)) {
+      # A sample has no columns to choose, so only the data check is shown.
+      res <- base_result()
+      showModal(modalDialog(title = NULL, size = "l", easyClose = TRUE, footer = modalButton("Close"),
+        h2("Data check"),
+        tags$ul(class = "check-list", lapply(if (is.null(res)) "Nothing is loaded." else data_check_lines(rv$check, res$meta), tags$li))))
       return(invisible(NULL))
     }
-    dataset(parsed$df); source_name(input$upload$name)
-    if (!is.null(parsed$note)) showNotification(parsed$note, type = "warning", duration = 12)
+    g <- rv$guess; cols <- rv$columns
+    pick <- function(saved, guessed) if (!is.null(saved) && !is.na(saved) && saved %in% names(tb)) saved else guessed
+    showModal(modalDialog(title = NULL, size = "l", easyClose = FALSE,
+      footer = tagList(modalButton("Cancel"), actionButton("use_columns", "Start the review", class = "btn btn-primary")),
+      h2("Set up your data"),
+      tags$p(class = "modal-lede", sprintf("%s has %s rows and %s columns. Check the choices below, then start.",
+        rv$file_name, format(nrow(tb), big.mark = ","), ncol(tb))),
+      div(class = "data-grid",
+        selectInput("col_time", "Times are in", choices = names(tb),
+                    selected = pick(cols$time, if (is.na(g$time_pick)) names(tb)[1] else g$time_pick), selectize = FALSE, width = "100%"),
+        selectInput("col_value", "Readings are in", choices = names(tb),
+                    selected = pick(cols$value, if (is.na(g$value_pick)) names(tb)[min(2, ncol(tb))] else g$value_pick), selectize = FALSE, width = "100%"),
+        selectInput("col_split", "Several series? Split by", choices = c("No, one series" = "", names(tb)),
+                    selected = pick(cols$split, if (length(g$split)) g$split[1] else ""), selectize = FALSE, width = "100%"),
+        uiOutput("split_value_ui"),
+        selectInput("dup_rule", "When readings share a time", choices = DUPLICATE_RULES,
+                    selected = cols$duplicates %||% "first", selectize = FALSE, width = "100%")),
+      uiOutput("data_preview")))
+  }
+  observeEvent(input$open_data, show_data_modal())
+
+  output$split_value_ui <- renderUI({
+    tb <- rv$table; col <- input$col_split
+    if (is.null(tb) || is.null(col) || !nzchar(col) || !col %in% names(tb)) return(NULL)
+    vals <- sort(unique(stats::na.omit(as.character(tb[[col]]))))
+    vals <- utils::head(vals, 200)
+    sel <- if (!is.null(rv$columns$split_value) && rv$columns$split_value %in% vals) rv$columns$split_value else vals[1]
+    selectInput("col_split_value", "Which series", choices = vals, selected = sel, selectize = FALSE, width = "100%")
   })
 
-  # The method list is filtered by persona: an operator sees the two plain
-  # methods, a researcher sees all of them. The default method is resistant seasonal.
-  output$method_choices <- renderUI({
-    persona <- input$persona %||% "operator"
-    avail <- if (persona == "researcher") method_registry
-             else method_registry %>% filter(audience == "operator")
-    choices <- setNames(avail$key, avail$label)
-    radioButtons("method", label = NULL, choices = choices,
-                 selected = "resistant", inline = FALSE)
+  # What the chosen columns would produce, recomputed as the choices change.
+  preview <- reactive({
+    tb <- rv$table
+    req(tb, input$col_time, input$col_value)
+    split <- input$col_split %||% ""
+    build_series(tb, input$col_time, input$col_value,
+                 if (nzchar(split)) split else NA, input$col_split_value %||% NA, input$dup_rule %||% "first")
   })
 
-  result <- reactive({
-    df <- dataset()
-    if (is.null(df)) return(NULL)
-    # An error in a reactive ends the session, which looks like the app
-    # dying, so it is caught and reported instead. Settings are held to the
-    # slider ranges because the socket can carry values the sliders cannot,
-    # and a negative sensitivity turns the expected range inside out.
-    clamp <- function(x, lo, hi, fallback) {
-      x <- suppressWarnings(as.numeric(x))
-      if (length(x) != 1 || !is.finite(x)) fallback else min(max(x, lo), hi)
-    }
-    tryCatch(
-      analyze_series(df,
-        sens = clamp(input$sens, 2, 6, 4.5),
-        penalty = clamp(input$penalty, 2, 30, 10),
-        period_choice = input$period_choice %||% "auto",
-        method = input$method %||% "resistant"),
-      error = function(e) {
-        showNotification(
-          paste0("The analysis could not finish: ", conditionMessage(e),
-                 ". Try another method or a different cycle setting."),
-          type = "error", duration = NULL)
-        NULL
-      })
-  })
-
-  # The chart lives client side. The payload carries the series and events
-  # as data frames, which Shiny serializes column wise, and chart.js turns
-  # them back into row records before any drawing happens.
-  observe({
-    res <- result()
-    if (is.null(res)) return(invisible(NULL))
-    session$sendCustomMessage("render-chart", list(
-      series = res$series %>% mutate(stamp = format(stamp, "%Y-%m-%dT%H:%M:%SZ")),
-      events = if (nrow(res$events)) {
-        res$events %>%
-          mutate(
-            title = map2_chr(type, direction, event_title),
-            when = fmt_stamp(res$series$stamp[peak], res$meta$cadence),
-            # The same multiple the cards show, so the model reasons from
-            # the numbers on screen and not from threshold units.
-            wobble = if_else(type == "shift", abs(peak_score),
-                             abs(peak_score) * res$meta$sens)
-          )
-      } else list(),
-      meta = list(
-        cadence = res$meta$cadence,
-        source = source_name(),
-        method = res$meta$method,
-        method_label = res$meta$method_label,
-        season_share = res$meta$season_share,
-        sens = res$meta$sens,
-        n = res$meta$n,
-        summary = overall_prose(res)
-      )
-    ))
-  })
-
-  output$summary_line <- renderUI({
-    res <- result()
-    if (is.null(res)) {
-      return(p(class = "summary-line",
-        "Open a sample on the left or bring your own CSV. The chart, the expected range, and the reading cards all appear the moment data lands."))
-    }
-    p(class = "summary-line", overall_prose(res))
-  })
-
-  output$reading_cards <- renderUI({
-    res <- result()
-    # Before any data arrives there is nothing to judge, and "no events"
-    # would suggest an analysis had run and come up empty.
-    if (is.null(dataset())) {
-      return(p(class = "hint", "Events will be listed here once data is loaded."))
-    }
-    if (is.null(res) || nrow(res$events) == 0) {
-      return(p(class = "hint", "No events under the current settings."))
-    }
-    ev <- res$events %>% arrange(desc(weight))
-    cards <- pmap(ev, function(...) {
-      e <- list(...)
-      unit_mult <- if (e$type == "shift") abs(e$peak_score) else abs(e$peak_score) * res$meta$sens
-      div(class = paste0("event-card type-", e$type), id = paste0("card-", e$id),
-        div(class = "event-head",
-          marker_glyph(e$type),
-          div(
-            div(class = "event-title", event_title(e$type, e$direction)),
-            div(class = "event-when", fmt_stamp(res$series$stamp[e$peak], res$meta$cadence))
-          )
-        ),
-        div(class = "event-text", event_prose(e, res$series, res$meta)),
-        div(class = "chip-row",
-          span(class = "stat-chip", sprintf("%sx usual wobble", fmt_mult(unit_mult))),
-          if (e$type == "run") span(class = "stat-chip", sprintf("%d readings", e$len)),
-          if (e$type == "shift") span(class = "stat-chip",
-            sprintf("%s to %s", fmt_num(e$before_level), fmt_num(e$after_level))),
-          tags$button(class = "stat-chip mark-jump", type = "button",
-            `data-event` = e$id, "Show on chart")
-        ),
-        div(class = "model-note", id = paste0("note-", e$id), style = "display:none;")
-      )
-    })
-    div(class = "reading-grid", cards)
-  })
-
-  # Researcher outputs. These render regardless of persona, since the panel
-  # that holds them is shown or hidden on the client, and computing them is
-  # cheap next to the analysis itself.
-  output$method_detail <- renderUI({
-    res <- result()
-    if (is.null(res)) return(p(class = "hint", "Load data to see method internals."))
-    m <- res$meta
-    cyc <- if (m$period >= 2L) sprintf("period %d, explaining %d percent of variance",
-                                       m$period, round(m$season_share * 100)) else "none detected"
+  output$data_preview <- renderUI({
+    p <- tryCatch(preview(), error = function(e) list(ok = FALSE, why = conditionMessage(e)))
+    if (!isTRUE(p$ok)) return(div(class = "setup-note", role = "status", p$why))
+    cad <- infer_cadence(p$df$stamp)
+    head_rows <- utils::head(p$df, 5)
     tagList(
-      tags$table(class = "kv-table",
-        tags$tr(tags$td("Method"), tags$td(m$method_label)),
-        tags$tr(tags$td("Readings"), tags$td(formatC(m$n, big.mark = ","))),
-        tags$tr(tags$td("Cadence"), tags$td(m$cadence)),
-        tags$tr(tags$td("Seasonal cycle"), tags$td(cyc)),
-        tags$tr(tags$td("Resistant scale"), tags$td(sprintf("%.4g", m$scale))),
-        tags$tr(tags$td("Sensitivity"), tags$td(sprintf("%.2f wobbles", m$sens))),
-        tags$tr(tags$td("Events found"), tags$td(nrow(res$events)))
-      )
-    )
+      h3("What the app will read"),
+      tags$p(sprintf("%s, taken %s, from %s to %s.", plural(nrow(p$df), "reading"), cad$every,
+                     fmt_stamp(min(p$df$stamp), cad), fmt_stamp(max(p$df$stamp), cad))),
+      div(class = "data-preview", tags$table(
+        tags$thead(tags$tr(tags$th("Time"), tags$th("Reading"))),
+        tags$tbody(lapply(seq_len(nrow(head_rows)), function(i) tags$tr(
+          tags$td(format(head_rows$stamp[i], "%Y-%m-%d %H:%M:%S", tz = "UTC")), tags$td(fmt_num(head_rows$value[i]))))))),
+      tags$ul(class = "check-list", lapply(Filter(Negate(is.null), c(
+        if (p$check$bad_time + p$check$bad_value > 0) sprintf("%s will be left out for a missing time or number.",
+                                                               plural(p$check$bad_time + p$check$bad_value, "row")),
+        if (p$check$shared > 0) sprintf("%s share a time with another row.", plural(p$check$shared, "reading")),
+        if (isTRUE(p$check$ambiguous)) sprintf("Dates read either way. They were taken %s.",
+                                               if (p$check$time_how == "month_first") "month first" else "day first"))), tags$li)))
   })
 
-  output$score_table <- renderTable({
-    res <- result()
-    if (is.null(res) || nrow(res$events) == 0) return(NULL)
-    res$events %>%
-      transmute(
-        id, type,
-        at = fmt_stamp(res$series$stamp[peak], res$meta$cadence),
-        `raw score` = round(peak_score, 3),
-        length = len,
-        weight = round(weight, 2)
-      ) %>%
-      arrange(desc(weight))
-  }, striped = TRUE, spacing = "xs", width = "100%")
-
-  output$repro_call <- renderText({
-    res <- result()
-    if (is.null(res)) return("analyze_series(df)")
-    m <- res$meta
-    sprintf('analyze_series(df, method = "%s", sens = %g, penalty = %g, period_choice = "%s")',
-            m$method, m$sens, isolate(input$penalty %||% 10), isolate(input$period_choice %||% "auto"))
+  # Starting the review from the dialog. A saved review waiting for its data
+  # is applied once the data it was written about has loaded.
+  observeEvent(input$use_columns, {
+    p <- tryCatch(preview(), error = function(e) list(ok = FALSE, why = conditionMessage(e)))
+    if (!isTRUE(p$ok)) { showNotification(p$why, type = "error"); return(NULL) }
+    split <- input$col_split %||% ""
+    columns <- list(time = input$col_time, value = input$col_value,
+                    split = if (nzchar(split)) split else NA_character_,
+                    split_value = if (nzchar(split)) input$col_split_value %||% NA_character_ else NA_character_,
+                    duplicates = input$dup_rule %||% "first")
+    removeModal()
+    pending <- rv$pending
+    same_file <- !is.null(rv$source) && identical(rv$source$name, rv$file_name)
+    start_series(p$df, list(kind = "file", name = rv$file_name), columns, p$check, keep = same_file)
+    if (!is.null(pending)) apply_pending(pending, p$df)
   })
 
-  output$template_csv <- downloadHandler(
-    filename = function() "nonconformity_template.csv",
-    content = function(file) {
-      sample_sensor() %>% slice_head(n = 48) %>% write_csv(file)
+  # Analysis ----
+  # The analysis runs on the series and the settings. The known events are
+  # matched afterward, so adding one does not run the detection again.
+  base_result <- reactive({
+    df <- rv$df
+    if (is.null(df)) return(NULL)
+    s <- settings()
+    tryCatch({
+      res <- analyze_series(df, s$sens, s$penalty, s$cycle, s$method)
+      res$events <- event_agreement(res)
+      res
+    }, error = function(e) {
+      showNotification(paste0("The analysis could not finish: ", conditionMessage(e),
+                              ". Another method or rhythm setting may work."), type = "error", duration = NULL)
+      NULL
+    })
+  })
+
+  full_result <- reactive({
+    res <- base_result()
+    if (is.null(res)) return(NULL)
+    res$events <- match_known(res$events, res$series, rv$known, res$meta$cadence$step)
+    res
+  })
+
+  # The chance check reruns the method a few times, so it waits until the
+  # settings stop moving before it starts.
+  chance <- debounce(reactive({
+    res <- base_result()
+    if (is.null(res)) return(NULL)
+    tryCatch(chance_check(res), error = function(e) NULL)
+  }), 400)
+
+  # The one sentence summary appears in several places and is built once.
+  # The chance check reaches the overview on its own, so its few seconds of
+  # rehearsal never hold up the queue or replay the chart.
+  observe({
+    res <- full_result(); ch <- chance()
+    if (is.null(res)) return(NULL)
+    session$sendCustomMessage("chance", list(
+      text = chance_prose(ch, res$meta$n) %||% "",
+      count = if (is.null(ch) || !is.finite(ch$mean)) NULL else round(ch$mean, 1)))
+  })
+
+  summary_line <- reactive({ res <- full_result(); if (is.null(res)) "" else overall_prose(res) })
+
+  # Times travel to the page as milliseconds since 1970, the unit the
+  # browser counts in, so no time zone is ever reinterpreted on the way.
+  iso_ms <- function(t) as.numeric(t) * 1000
+
+  # Everything the page needs for one analysis, in one message. The prose
+  # is built here, in R, so the page shows exactly the sentences the report
+  # will print. Decisions are read without taking a dependency on them, or
+  # every decision would send the whole analysis back to the page.
+  payload <- function(res) {
+    s <- res$series; m <- res$meta; ev <- res$events
+    events <- if (nrow(ev)) lapply(seq_len(nrow(ev)), function(i) {
+      e <- ev[i, ]
+      seen <- strsplit(e$seen_by, "|", fixed = TRUE)[[1]]
+      ran <- METHODS$label[METHODS$label %in% unique(c(seen, METHODS$label))]
+      list(id = e$id, type = e$type, direction = e$direction,
+           title = event_title(e$type, e$direction),
+           when = fmt_stamp(s$stamp[e$peak], m$cadence),
+           when_full = if (e$len > 1 && e$type != "shift")
+             paste(fmt_stamp(s$stamp[e$start], m$cadence), "to", fmt_stamp(s$stamp[e$end], m$cadence))
+             else fmt_stamp(s$stamp[e$peak], m$cadence),
+           start_t = iso_ms(s$stamp[e$start]), end_t = iso_ms(s$stamp[e$end]), peak_t = iso_ms(s$stamp[e$peak]),
+           value = s$value[e$peak], expected = s$expected[e$peak],
+           size = e$size, size_text = paste0(fmt_mult(e$size), "×"), len = e$len, weight = e$weight,
+           levels_text = if (e$type == "shift") paste(fmt_num(e$before_level), "to", fmt_num(e$after_level)) else "",
+           prose = event_prose(e, s, m), agree_text = agreement_prose(e, m), rating = e$rating,
+           observed_text = fmt_num(s$value[e$peak]), expected_text = fmt_num(s$expected[e$peak]),
+           before_text = fmt_num(e$before_level), after_text = fmt_num(e$after_level),
+           seen_n = e$seen_n, seen_of = e$seen_of, margin_text = paste0(fmt_mult(e$margin), "\u00d7"),
+           holds = if (is.na(e$holds)) NULL else isTRUE(e$holds),
+           snippet = event_snippet(s, e),
+           methods = lapply(METHODS$label, function(l) list(label = l, seen = l %in% seen)),
+           known = e$known)
+    }) else list()
+    # Past twenty thousand readings the browser is sent the lowest and
+    # highest reading in each of eight thousand slices, plus every reading
+    # an event touches, which keeps the chart honest and the page quick.
+    keep <- seq_len(nrow(s))
+    if (nrow(s) > 20000) {
+      slice <- ceiling(seq_len(nrow(s)) / (nrow(s) / 8000))
+      keep <- unlist(lapply(split(seq_len(nrow(s)), slice), function(i) i[c(which.min(s$value[i]), which.max(s$value[i]))]))
+      if (nrow(ev)) keep <- c(keep, unlist(lapply(seq_len(nrow(ev)), function(i) ev$start[i]:ev$end[i])))
+      keep <- sort(unique(keep))
     }
-  )
+    known <- rv$known
+    list(
+      series = data.frame(stamp = format(s$stamp[keep], "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+                          value = s$value[keep], lo = s$lo[keep], hi = s$hi[keep],
+                          trend = s$trend[keep], gap = s$gap_before[keep]),
+      events = events,
+      known = if (nrow(known)) lapply(seq_len(nrow(known)), function(i) list(
+        start_t = iso_ms(known$start[i]), end_t = if (is.na(known$end[i])) NULL else iso_ms(known$end[i]),
+        label = known$label[i], when = fmt_stamp(known$start[i], m$cadence))) else list(),
+      decisions = if (length(isolate(rv$decisions))) isolate(rv$decisions) else setNames(list(), character(0)),
+      model_notes = if (length(isolate(rv$model_notes))) isolate(rv$model_notes) else setNames(list(), character(0)),
+      model = list(ready = isolate(model_ready())),
+      meta = list(file_base = isolate(file_base()), name = isolate(rv$source$name) %||% "",
+                  summary = overall_prose(res), method = m$method_label))
+  }
 
-  observeEvent(input$data_guide, {
-    showModal(modalDialog(title = "Data guide", size = "l", easyClose = TRUE,
-      p("Nonconformity reads a plain CSV with two columns."),
-      tags$table(
-        tags$tr(tags$th("Column"), tags$th("Accepted names"), tags$th("Format")),
-        tags$tr(tags$td("Timestamp"), tags$td("stamp, timestamp, time, date, datetime, ds"),
-                tags$td("ISO dates or datetimes, one per row, any regular cadence")),
-        tags$tr(tags$td("Value"), tags$td("value, y, count, load, amount, measure"),
-                tags$td("Plain numbers, no currency signs or separators"))
-      ),
-      p("Ten readings is the floor, and a few full cycles work far better. Hourly data earns a daily cycle after two days, daily data earns a weekly cycle after two weeks."),
-      p("The template link under the upload box gives a small working example."),
-      footer = modalButton("Close")))
+  # A new analysis goes to the page whenever the data, the settings, or the
+  # known events change.
+  observe({
+    res <- full_result()
+    if (is.null(res)) return(NULL)
+    session$sendCustomMessage("review", payload(res))
   })
 
-  observeEvent(input$model_guide, {
-    showModal(modalDialog(title = "Local model", size = "l", easyClose = TRUE,
-      p("Nonconformity can put a language model running on your own machine to work on top of the analysis. The detection itself never touches the model, so every number on screen stays the same with or without one. The model reads the analysis, the event list, and the summary numbers, never your raw readings."),
-      h3("What the model can do here"),
-      tags$ul(
-        tags$li("Summarize the whole run and say which events matter most and why."),
-        tags$li("Add a short note to each event card naming likely operational causes and one check to run next."),
-        tags$li("Answer typed questions about the loaded data in the Ask panel."),
-        tags$li("Draft an incident writeup you can copy into a ticket or report.")
-      ),
-      h3("Setup"),
-      tags$ol(
-        tags$li(HTML("Install Ollama from <a href='https://ollama.com' target='_blank' rel='noopener'>ollama.com</a> and start it.")),
-        tags$li("Pull a model in a terminal, for example: ollama pull llama3.2"),
-        tags$li("Back here, press Check connection, pick the model, then use any of the model actions.")
-      ),
-      h3("Four options and their tradeoffs"),
-      tags$table(
-        tags$tr(tags$th("Model"), tags$th("Size"), tags$th("Character")),
-        tags$tr(tags$td("llama3.2:3b"), tags$td("about 2 GB"), tags$td("Fast on most laptops, short and direct")),
-        tags$tr(tags$td("qwen2.5:7b"), tags$td("about 4.7 GB"), tags$td("Stronger reasoning about operational causes")),
-        tags$tr(tags$td("mistral:7b"), tags$td("about 4.1 GB"), tags$td("Balanced pace and quality")),
-        tags$tr(tags$td("gemma2:9b"), tags$td("about 5.4 GB"), tags$td("Most careful wording, slowest of the four"))
-      ),
-      p("Every model output is labeled as such, kept apart from the deterministic reading, and worth the same skepticism as any model output."),
-      footer = modalButton("Close")))
+  # The review bar and the Detection panel sit inside parts of the page that
+  # start hidden, and Shiny pauses hidden outputs, so these two always run.
+  output$source_line <- renderUI({
+    res <- full_result()
+    if (is.null(res)) return(NULL)
+    m <- res$meta
+    tagList(div(class = "source-name", rv$source$name),
+            div(class = "source-facts", sprintf("%s · %s · %s to %s", plural(m$n, "reading"), m$cadence$every,
+                                                fmt_stamp(m$from, m$cadence), fmt_stamp(m$to, m$cadence))))
+  })
+
+  output$detect_side <- renderUI({
+    res <- full_result()
+    if (is.null(res)) return(NULL)
+    m <- res$meta
+    ch <- chance_prose(chance(), m$n)
+    tagList(
+      tags$p(class = "chance", if (is.null(ch)) "The chance check is working." else ch),
+      tags$p(summary_line()),
+      tags$table(class = "kv-table",
+        tags$tr(tags$td("Method that ran"), tags$td(m$method_label)),
+        tags$tr(tags$td("Usual variation"), tags$td(class = "num", fmt_num(m$scale))),
+        tags$tr(tags$td("Rhythm removed"), tags$td(if (length(m$cycles)) listing(CYCLE_NAMES[m$cycles]) else "None")),
+        tags$tr(tags$td("Rhythm explains"), tags$td(sprintf("%d percent of the movement", round(100 * m$season_share))))),
+      tags$ul(class = "check-list", style = "margin-top:10px", lapply(data_check_lines(rv$check, m), tags$li)))
+  })
+
+  outputOptions(output, "source_line", suspendWhenHidden = FALSE)
+  outputOptions(output, "detect_side", suspendWhenHidden = FALSE)
+
+  # Decisions ----
+  # Each arrives from the page and is checked before it is kept: the id must
+  # look like one the app makes, the status must be one of four words, and a
+  # note is cut to a sane length.
+  id_ok <- function(id) is.character(id) && length(id) == 1 && grepl("^ev-(spike|dip|run|shift)-m?[0-9]{1,13}$", id)
+
+  observeEvent(input$decision, {
+    d <- input$decision
+    if (!id_ok(d$id) || !isTRUE(d$status %in% names(STATUS_WORDS))) return(NULL)
+    note <- if (is.character(d$note) && length(d$note) == 1) substr(gsub("[\r]", "", d$note), 1, 4000) else ""
+    cur <- rv$decisions
+    if (d$status == "new" && !nzchar(note)) cur[[d$id]] <- NULL
+    else cur[[d$id]] <- list(status = d$status, note = note)
+    rv$decisions <- cur
+  })
+
+  # The page says which event is in focus, so Add as a known event can
+  # start from that event's time.
+  observeEvent(input$focus_event, { if (id_ok(input$focus_event)) rv$focus <- input$focus_event })
+
+  # Known events ----
+  # Known events. Each is checked before it is kept: a label of at most two
+  # hundred characters with no control characters, a start time that reads
+  # as a time, and an end, if given, after the start.
+  add_known_modal <- function(start = "", label = "") {
+    showModal(modalDialog(title = NULL, easyClose = TRUE,
+      footer = tagList(modalButton("Cancel"), actionButton("known_ok", "Add it", class = "btn btn-primary")),
+      h2("Add a known event"),
+      tags$p(class = "modal-lede", "Something you already know happened, such as a deploy, a holiday, or a price change."),
+      textInput("known_label", "What happened", value = label, placeholder = "Deploy of version 2.3", width = "100%"),
+      div(class = "data-grid",
+        textInput("known_start", "When it started", value = start, placeholder = "2026-06-02 23:00", width = "100%"),
+        textInput("known_end", "When it ended, if it lasted", placeholder = "Leave empty for a moment", width = "100%")),
+      tags$p(class = "hint", "Times are read as written in the file, in the same clock as the readings.")))
+  }
+  observeEvent(input$add_known, add_known_modal())
+  observeEvent(input$known_from_event, {
+    res <- full_result(); id <- input$known_from_event$id
+    if (is.null(res) || !id_ok(id)) return(NULL)
+    i <- match(id, res$events$id)
+    if (is.na(i)) return(NULL)
+    add_known_modal(format(res$series$stamp[res$events$start[i]], "%Y-%m-%d %H:%M", tz = "UTC"))
+  })
+  observeEvent(input$known_ok, {
+    lab <- trimws(substr(gsub("[[:cntrl:]]", " ", input$known_label %||% ""), 1, 200))
+    st <- parse_times(input$known_start %||% "")$t
+    en <- if (nzchar(trimws(input$known_end %||% ""))) parse_times(input$known_end)$t else as.POSIXct(NA)
+    if (!nzchar(lab) || length(st) != 1 || is.na(st)) {
+      showNotification("A label and a readable start time are both needed, such as 2026-06-02 23:00.", type = "warning")
+      return(NULL)
+    }
+    if (!is.na(en) && en < st) en <- as.POSIXct(NA)
+    k <- rbind(rv$known, data.frame(start = st, end = en, label = lab, stringsAsFactors = FALSE))
+    rv$known <- k[order(k$start), , drop = FALSE]
+    removeModal()
+  })
+  observeEvent(input$known_remove, {
+    i <- suppressWarnings(as.integer(input$known_remove$index))
+    if (length(i) != 1 || is.na(i) || i < 1 || i > nrow(rv$known)) return(NULL)
+    rv$known <- rv$known[-i, , drop = FALSE]
+  })
+  observeEvent(input$known_file, {
+    f <- input$known_file
+    out <- read_known_file(f$datapath, f$name)
+    if (!isTRUE(out$ok)) { showNotification(out$why, type = "error"); return(NULL) }
+    k <- rbind(rv$known, out$known)
+    k <- k[!duplicated(paste(as.numeric(k$start), k$label)), , drop = FALSE]
+    rv$known <- utils::head(k[order(k$start), , drop = FALSE], 2000)
+    showNotification(sprintf("%s added%s.", plural(nrow(out$known), "known event"),
+      if (out$dropped > 0) sprintf(", and %s without a time or label left out", plural(out$dropped, "row")) else ""),
+      type = "message")
+  })
+
+  # Saved reviews ----
+  # A saved review applies its decisions and known events once its data is
+  # loaded. A fingerprint mismatch is said out loud rather than refused,
+  # since a file with a few rows added is still worth reviewing against.
+  apply_pending <- function(rec, df) {
+    if (!is.na(rec$fingerprint) && !identical(rec$fingerprint, series_fingerprint(df))) {
+      showNotification("This data is not quite the series the review was written about, so some decisions may not find their events.",
+                       type = "warning", duration = 12)
+    }
+    rv$known <- rec$known; rv$decisions <- rec$decisions; rv$model_notes <- rec$model_notes
+    rv$pending <- NULL
+  }
+
+  # Opening a saved review restores the settings first, then the data. A
+  # sample reopens by itself; a file is asked for, because a review holds
+  # no readings.
+  observeEvent(input$review_file, {
+    rec <- read_review_file(input$review_file$datapath)
+    if (!isTRUE(rec$ok)) {
+      showModal(modalDialog(title = "That review could not be opened", rec$why, easyClose = TRUE, footer = modalButton("Close")))
+      return(NULL)
+    }
+    st <- rec$settings
+    updateRadioButtons(session, "method", selected = st$method)
+    updateSliderInput(session, "sens", value = st$sens)
+    updateSliderInput(session, "penalty", value = st$penalty)
+    updateSelectInput(session, "cycle", selected = st$cycle)
+    if (rec$source$kind == "sample" && !is.na(rec$source$sample)) {
+      s <- SAMPLES[[rec$source$sample]]
+      rv$table <- NULL
+      start_series(s$make(), list(kind = "sample", sample = rec$source$sample, name = s$title))
+      apply_pending(rec, s$make())
+      return(NULL)
+    }
+    rv$pending <- rec
+    if (!is.null(rv$df) && identical(series_fingerprint(rv$df), rec$fingerprint)) {
+      apply_pending(rec, rv$df)
+      session$sendCustomMessage("show-view", "review")
+      return(NULL)
+    }
+    rv$columns <- rec$columns
+    showModal(modalDialog(title = NULL, easyClose = TRUE, footer = modalButton("Not now"),
+      h2("Now open its data"),
+      tags$p(class = "modal-lede", sprintf(
+        "The review holds your decisions and notes but not the readings. Open %s, the file it was written about, and the review will pick up where it stopped.",
+        if (is.na(rec$source$name)) "the data file" else rec$source$name)),
+      tags$label(class = "btn btn-primary file-btn", "Choose the data file",
+        tags$input(id = "pending_file", type = "file", accept = paste(file_accept(), collapse = ","),
+                   `aria-label` = "Choose the data file for this review"))))
+  })
+
+  observeEvent(input$pending_file, {
+    f <- input$pending_file
+    rt <- read_table_file(f$datapath, f$name)
+    if (!isTRUE(rt$ok)) { showNotification(rt$why, type = "error"); return(NULL) }
+    rv$table <- rt$df; rv$file_name <- f$name; rv$guess <- guess_columns(rt$df)
+    cols <- rv$columns
+    built <- if (!is.null(cols) && isTRUE(cols$time %in% names(rt$df)) && isTRUE(cols$value %in% names(rt$df))) {
+      build_series(rt$df, cols$time, cols$value, cols$split, cols$split_value, cols$duplicates)
+    } else NULL
+    if (isTRUE(built$ok)) {
+      removeModal()
+      rec <- rv$pending
+      start_series(built$df, list(kind = "file", name = f$name), cols, built$check)
+      apply_pending(rec, built$df)
+    } else {
+      show_data_modal()
+    }
+  })
+
+  # Exports ----
+  # File names come from the source name, reduced to letters, digits, and
+  # hyphens, with the date, so repeated exports sort by day and never carry
+  # a character a file system would refuse.
+  stamp_name <- function(ext) function() paste0(file_base(), "-", format(Sys.Date(), "%Y%m%d"), ext)
+
+  report_html <- function() {
+    res <- full_result(); req(res)
+    build_report(res, res$events, rv$decisions, rv$model_notes, rv$known, rv$source$name,
+                 data_check_lines(rv$check, res$meta), chance_prose(chance(), res$meta$n),
+                 summary_line(), rv$model_summary)
+  }
+  output$dl_report <- downloadHandler(stamp_name("-report.html"), function(file) writeLines(report_html(), file, useBytes = TRUE))
+  output$dl_report_done <- downloadHandler(stamp_name("-report.html"), function(file) writeLines(report_html(), file, useBytes = TRUE))
+  output$dl_events <- downloadHandler(stamp_name("-events.csv"), function(file) {
+    res <- full_result(); req(res)
+    utils::write.csv(events_table(res, res$events, rv$decisions, rv$model_notes), file, row.names = FALSE, fileEncoding = "UTF-8")
+  })
+  output$dl_series <- downloadHandler(stamp_name("-series.csv"), function(file) {
+    res <- full_result(); req(res)
+    utils::write.csv(clean_series_table(res), file, row.names = FALSE)
+  })
+  output$dl_script <- downloadHandler(stamp_name(".R"), function(file) {
+    res <- full_result(); req(res)
+    writeLines(build_r_script(res$meta, rv$source$name %||% "data"), file, useBytes = TRUE)
+  })
+  output$dl_review <- downloadHandler(stamp_name("-review.json"), function(file) {
+    req(rv$df)
+    s <- settings()
+    rec <- review_record(source = rv$source, fingerprint = series_fingerprint(rv$df), columns = rv$columns,
+                         settings = list(method = s$method, sens = s$sens, penalty = s$penalty, cycle = s$cycle),
+                         known = rv$known, decisions = rv$decisions, model_notes = rv$model_notes)
+    jsonlite::write_json(rec, file, auto_unbox = TRUE, pretty = TRUE, null = "null", na = "null")
+  })
+
+  # Help and Settings ----
+  observeEvent(input$open_help, {
+    showModal(modalDialog(title = NULL, size = "xl", easyClose = TRUE, footer = modalButton("Close"),
+                          h2("Help"), help_body()))
+  })
+
+  # Settings. Appearance and color are kept in this browser by the page;
+  # the model address and name are kept in the app's own configuration
+  # folder, because they belong to the machine rather than to a browser.
+  observeEvent(input$open_settings, {
+    showModal(modalDialog(title = NULL, size = "l", easyClose = TRUE, footer = modalButton("Close"),
+      h2("Settings"),
+      div(class = "settings-group",
+        div(class = "settings-label", "Appearance"),
+        div(class = "seg", role = "group", `aria-label` = "Appearance",
+          tags$button(type = "button", `data-theme-choice` = "dark", `aria-pressed` = "true", "Dark"),
+          tags$button(type = "button", `data-theme-choice` = "light", `aria-pressed` = "false", "Light"))),
+      div(class = "settings-group",
+        div(class = "settings-label", "Color settings"),
+        div(class = "palette-list", role = "radiogroup", `aria-label` = "Color settings",
+          lapply(PALETTE_NAMES, function(p) {
+            tags$button(type = "button", class = "palette-choice", role = "radio", `data-palette` = p,
+              `aria-checked` = if (p == "standard") "true" else "false",
+              span(class = "pc-name", PALETTE_LABELS[[p]][1]), span(class = "pc-note", PALETTE_LABELS[[p]][2]),
+              palette_swatch(p))
+          })),
+        tags$p(class = "hint", "Deuteranopia and protanopia are separate settings because the two lose the red to green axis differently: under protanopia the red end also darkens, so colors that stay apart for one can collapse for the other.")),
+      div(class = "settings-group",
+        div(class = "settings-label", "Local model"),
+        textInput("ollama_url", "Address", value = isolate(pref_url()), width = "100%"),
+        textInput("ollama_model", "Model name", value = isolate(pref_model()), width = "100%"),
+        tags$p(class = "hint", "Local model in the header sets one up.")),
+      div(class = "settings-group",
+        div(class = "settings-label", "Tour"),
+        tags$button(type = "button", id = "show-tour", class = "btn", "Take the short tour again")),
+      tags$p(class = "colophon", paste0(APP_NAME, " ", APP_VERSION,
+        ". Built with R and Shiny. Copyright 2026 Abhik Roy, released under the PolyForm Noncommercial License 1.0.0."))))
+  })
+
+  observeEvent(input$ollama_url, {
+    if (!valid_model_address(input$ollama_url)) return(NULL)
+    pref_url(input$ollama_url)
+    write_prefs(list(ollama_url = input$ollama_url))
+    if (!is_local_address(input$ollama_url)) {
+      showNotification("That address is another computer, not this one. Anything sent to the model would leave this machine. Use localhost to keep it here.",
+                       type = "warning", duration = 12)
+    }
+    check_model()
+  }, ignoreInit = TRUE)
+  observeEvent(input$ollama_model, {
+    if (!valid_model_name(input$ollama_model)) return(NULL)
+    pref_model(input$ollama_model)
+    write_prefs(list(ollama_model = input$ollama_model))
+    check_model()
+  }, ignoreInit = TRUE)
+
+  # Local model use ----
+  # The model is asked only about the analysis: the summary, the events with
+  # their sizes and times, the agreement ratings, and the reviewer's own
+  # decisions and notes. The readings themselves are never sent.
+  model_ready <- reactiveVal(FALSE)
+  check_model <- function() {
+    st <- tryCatch(ollama_status(isolate(pref_url())), error = function(e) list(running = FALSE, models = character(0)))
+    want <- isolate(pref_model())
+    model_ready(isTRUE(st$running) && any(st$models == want | sub(":.*$", "", st$models) == sub(":.*$", "", want)))
+  }
+  check_model()
+
+  analysis_context <- function(res) {
+    ev <- res$events; m <- res$meta
+    lines <- if (nrow(ev)) vapply(seq_len(nrow(ev)), function(i) {
+      e <- ev[i, ]; d <- decision_of(rv$decisions, e$id)
+      paste0("- ", event_title(e$type, e$direction), " at ", fmt_stamp(res$series$stamp[e$peak], m$cadence),
+             ", ", fmt_mult(e$size), " times the usual variation, agreement ", e$rating,
+             if (nzchar(e$known)) paste0(", matches known event: ", e$known) else "",
+             ". Reviewer decision: ", STATUS_WORDS[[d$status]],
+             if (nzchar(d$note)) paste0(". Reviewer note: ", d$note) else "")
+    }, "") else "- none"
+    paste0("Series: ", rv$source$name, ". ", summary_line(), "\nMethod: ", m$method_label,
+           ". Events are readings more than ", m$sens, " times the usual variation from the expected level.\n",
+           "Events (", nrow(ev), "):\n", paste(lines, collapse = "\n"))
+  }
+
+  # Every model call shows progress and returns an answer or a reason, never
+  # an error, since a missing model is an ordinary state for this app.
+  run_model <- function(prompt, what) {
+    withProgress(message = what, value = 0.5, ask_model(prompt, pref_url(), pref_model()))
+  }
+
+  observeEvent(input$ask_event, {
+    res <- full_result(); id <- input$ask_event$id
+    if (is.null(res) || !id_ok(id)) return(NULL)
+    i <- match(id, res$events$id)
+    if (is.na(i)) return(NULL)
+    e <- res$events[i, ]
+    prompt <- paste0("You are helping someone review one unusual moment in an operational time series taken ",
+      res$meta$cadence$every, ". The event: ", event_prose(e, res$series, res$meta),
+      if (nzchar(e$known)) paste0(" It lines up with a known event: ", e$known, ".") else "",
+      " In three short sentences, name the two or three most common causes of an event like this and one check ",
+      "a reviewer could run next. Plain language, no preamble, no markdown, no numbers that are not given above.")
+    out <- run_model(prompt, "Asking the local model")
+    if (isTRUE(out$ok)) {
+      notes <- rv$model_notes; notes[[id]] <- list(model = pref_model(), text = out$text); rv$model_notes <- notes
+    }
+    session$sendCustomMessage("event-note", list(id = id, ok = isTRUE(out$ok), model = pref_model(),
+                                                 text = if (isTRUE(out$ok)) out$text else out$message))
+  })
+
+  # The model card appears only once a model is answering, so a review
+  # without one shows nothing that cannot be used.
+  output$model_card <- renderUI({
+    if (!model_ready()) return(NULL)
+    summary <- rv$model_summary
+    div(class = "pane", id = "model-card",
+      div(class = "pane-title", span("Local model"), span(class = "hint", pref_model())),
+      tags$p(class = "hint", "Reads the analysis, your decisions, and your notes, never the readings. Everything here is written by the model and labeled so."),
+      div(class = "btn-cluster",
+        actionButton("model_summary", "Summarize the review", class = "btn"),
+        actionButton("model_incident", "Draft an incident note", class = "btn")),
+      if (!is.null(summary)) div(class = "model-note",
+        span(class = "model-tag", paste(summary$kind, "from", summary$model)), summary$text),
+      div(class = "chat-log", lapply(rv$chat, function(turn)
+        div(class = paste("chat-turn", turn$who), turn$text))),
+      div(class = "chat-row",
+        textInput("chat_q", NULL, placeholder = "Ask about this review, such as which event matters most", width = "100%"),
+        actionButton("chat_send", "Ask", class = "btn btn-primary")))
+  })
+
+  observeEvent(input$model_summary, {
+    res <- full_result(); req(res)
+    out <- run_model(paste0("You are reading an anomaly review. Using only the information below, write three or four ",
+      "sentences for a busy colleague: which events matter most and why, what the reviewer concluded, and whether ",
+      "anything still needs attention. Plain language, no preamble, no markdown.\n\n", analysis_context(res)),
+      "Summarizing the review")
+    rv$model_summary <- if (isTRUE(out$ok)) list(kind = "Summary", model = pref_model(), text = out$text) else
+      list(kind = "No answer", model = pref_model(), text = out$message)
+  })
+  observeEvent(input$model_incident, {
+    res <- full_result(); req(res)
+    out <- run_model(paste0("You are writing a short incident note from an anomaly review. Write four short paragraphs ",
+      "with no markdown: what was observed, when and how large, the likely causes given the reviewer's notes, and a ",
+      "next step. Ground every claim in the information below and do not invent specifics.\n\n", analysis_context(res)),
+      "Drafting an incident note")
+    rv$model_summary <- if (isTRUE(out$ok)) list(kind = "Draft incident note", model = pref_model(), text = out$text) else
+      list(kind = "No answer", model = pref_model(), text = out$message)
+  })
+  # Questions keep the last four exchanges as context, enough for a follow
+  # up question and short enough that a small model keeps up.
+  observeEvent(input$chat_send, {
+    res <- full_result(); req(res)
+    q <- trimws(substr(input$chat_q %||% "", 1, 1000))
+    if (!nzchar(q)) return(NULL)
+    history <- utils::tail(rv$chat, 8)
+    hist_text <- paste(vapply(history, function(t) paste0(if (t$who == "you") "Question: " else "Answer: ", t$text), ""), collapse = "\n")
+    out <- run_model(paste0("You are answering a question about one anomaly review. Use only the information below. ",
+      "If the answer is not there, say so plainly. Under 80 words, no markdown.\n\n", analysis_context(res),
+      if (nzchar(hist_text)) paste0("\n\nEarlier in this conversation:\n", hist_text) else "",
+      "\n\nQuestion: ", q), "Asking the local model")
+    rv$chat <- c(rv$chat, list(list(who = "you", text = q)),
+                 list(list(who = "model", text = if (isTRUE(out$ok)) out$text else out$message)))
+    updateTextInput(session, "chat_q", value = "")
+  })
+
+  # Local model setup, in three steps. Which step a reader is on is a fact
+  # about the machine, computed from what is installed and running rather
+  # than remembered.
+  setup_note <- reactiveVal(NULL)
+  machine <- reactiveVal(NULL)
+  setup_tick <- reactiveVal(0)
+  runtime_now <- reactive({ setup_tick(); runtime_state(pref_url()) })
+
+  show_models_modal <- function() {
+    showModal(modalDialog(title = NULL, size = "l", easyClose = TRUE, footer = modalButton("Close"),
+      h2("Set up a local language model"),
+      tags$p(class = "modal-lede", paste0(
+        "Optional. A model can suggest causes, summarize a review, and draft an incident note. It never changes a number, nothing in ",
+        APP_NAME, " depends on one, and everything below happens on this machine.")),
+      uiOutput("model_setup")))
+  }
+  observeEvent(input$open_models, show_models_modal())
+
+  output$model_setup <- renderUI(model_setup_ui(runtime_now(), input$setup_route %||% prefs$setup_route,
+                                                  machine(), input$pull_choice))
+
+  observeEvent(input$setup_route, write_prefs(list(setup_route = input$setup_route)), ignoreInit = TRUE)
+
+  # These controls act on the machine running the app, so they act only for
+  # someone sitting at that machine. The address comes from the socket, not
+  # from anything the page sends.
+  local_client <- client_is_local(session$request)
+  remote_refused <- function() {
+    if (local_client) return(FALSE)
+    setup_note("This copy of Nonconformity is being reached over a network, so it will not download, start, remove, or read anything on the computer serving it. Run Nonconformity on your own computer to set up a model.")
+    TRUE
+  }
+  # R answers one request at a time, so presses that arrive during a long
+  # install queue up. Anything within a minute of a run starting is dropped.
+  run_started <- reactiveVal(0)
+  too_soon <- function() {
+    now <- as.numeric(Sys.time())
+    if (now - run_started() < 60) return(TRUE)
+    run_started(now)
+    FALSE
+  }
+  after_setup <- function() { setup_tick(setup_tick() + 1); check_model() }
+
+  observeEvent(input$scan_machine, { if (!remote_refused()) machine(machine_report()) })
+  observeEvent(input$run_recheck, { setup_note(NULL); after_setup() })
+  observeEvent(input$run_install, {
+    if (remote_refused()) return(NULL)
+    if (too_soon()) { setup_note("That is already running. A first install takes several minutes."); return(NULL) }
+    withProgress(message = "Setting up the runtime", value = 0.1, {
+      res <- managed_install(function(text) setProgress(detail = text))
+      if (isTRUE(res$ok)) {
+        started <- managed_start(pref_url(), function(text) setProgress(detail = text))
+        setup_note(paste(res$message, started$message))
+      } else setup_note(res$message)
+    })
+    run_started(0); after_setup()
+  })
+  observeEvent(input$run_start, {
+    if (remote_refused()) return(NULL)
+    if (too_soon()) { setup_note("The server is already starting. Give it a moment."); return(NULL) }
+    res <- withProgress(message = "Starting the runtime", value = 0.5,
+                        managed_start(pref_url(), function(text) setProgress(detail = text)))
+    run_started(0); setup_note(res$message); after_setup()
+  })
+  observeEvent(input$use_model, {
+    name <- input$pull_choice
+    req(valid_model_name(name))
+    pref_model(name); write_prefs(list(ollama_model = name))
+    setup_note(paste(name, "is the model this app will use.")); after_setup()
+  })
+  observeEvent(input$run_pull, {
+    if (remote_refused()) return(NULL)
+    name <- input$pull_choice
+    req(valid_model_name(name))
+    res <- withProgress(message = paste("Downloading", name), value = 0.3,
+                        pull_model(name, function(text) setProgress(detail = text)))
+    setup_note(res$message)
+    if (isTRUE(res$ok)) { pref_model(name); write_prefs(list(ollama_model = name)) }
+    after_setup()
+  })
+  # Removal asks first. A download can be repeated; deleting several
+  # gigabytes the reader did not mean to delete cannot be undone from here.
+  observeEvent(input$drop_model, {
+    name <- input$pull_choice
+    req(valid_model_name(name))
+    showModal(modalDialog(title = paste("Remove", name),
+      "This deletes the model from the runtime's store on this machine. It can be downloaded again at any time.",
+      footer = tagList(modalButton("Keep it"), actionButton("drop_model_ok", paste("Remove", name), class = "btn btn-primary"))))
+  })
+  observeEvent(input$drop_model_ok, {
+    if (remote_refused()) return(NULL)
+    name <- input$pull_choice
+    req(valid_model_name(name))
+    removeModal()
+    res <- remove_model(name)
+    setup_note(res$message); after_setup(); show_models_modal()
+  })
+  observeEvent(input$drop_runtime, {
+    showModal(modalDialog(title = "Remove the runtime",
+      "This deletes the folder this app downloaded, with every model inside it. Nothing outside that folder is touched.",
+      footer = tagList(modalButton("Keep it"), actionButton("drop_runtime_ok", "Remove it", class = "btn btn-primary"))))
+  })
+  observeEvent(input$drop_runtime_ok, {
+    if (remote_refused()) return(NULL)
+    removeModal()
+    res <- remove_runtime()
+    setup_note(res$message); after_setup(); show_models_modal()
   })
 }
 

@@ -1,82 +1,107 @@
-# Contrast audit for Nonconformity.
-# The stylesheet is the single source of truth, so this script parses the
-# token blocks out of www/styles.css, composes each of the eight theme and
-# palette combinations the way the cascade would, and checks every pair
-# that carries text meaning against WCAG 2.2 at 4.5 to 1.
+# test_contrast.R
+# Every text and mark pairing in the app, checked to WCAG 2.2 across all ten
+# theme and color combinations, and the four event colors checked again
+# under simulated color vision. The token values are parsed straight
+# out of app.css through R/appearance.R, so this test reads exactly what the
+# app ships, and an edit that dims a token or collapses two colors fails the
+# build rather than reaching a reader.
 
-css_path <- if (file.exists("www/styles.css")) "www/styles.css" else "../www/styles.css"
-css <- readLines(css_path, warn = FALSE)
+suppressPackageStartupMessages(library(shiny))
 
-# Pull a named vector of custom properties from one selector block. The
-# blocks are flat, so a simple brace scan is enough and keeps the audit
-# free of any parsing dependency.
-block_tokens <- function(selector) {
-  start <- grep(paste0("^", gsub("\\.", "\\\\.", selector), " \\{$"), css)
-  if (length(start) == 0) return(character(0))
-  out <- character(0)
-  i <- start[1] + 1
-  while (i <= length(css) && !grepl("^\\}", css[i])) {
-    m <- regmatches(css[i], regexec("--([a-z0-9-]+):\\s*(#[0-9a-fA-F]{6})", css[i]))[[1]]
-    if (length(m) == 3) out[m[2]] <- m[3]
-    i <- i + 1
-  }
-  out
+source("R/appearance.R")
+
+lin <- function(c) ifelse(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055)^2.4)
+rgb_lin <- function(h) lin(as.numeric(grDevices::col2rgb(h)) / 255)
+lum <- function(h) sum(c(0.2126, 0.7152, 0.0722) * rgb_lin(h))
+ratio <- function(fg, bg) {
+  a <- lum(fg); b <- lum(bg)
+  (max(a, b) + 0.05) / (min(a, b) + 0.05)
 }
 
-# Relative luminance and contrast ratio, straight from the WCAG formula.
-lum <- function(hex) {
-  v <- strtoi(c(substr(hex, 2, 3), substr(hex, 4, 5), substr(hex, 6, 7)), 16L) / 255
-  v <- ifelse(v <= 0.03928, v / 12.92, ((v + 0.055) / 1.055) ^ 2.4)
-  sum(v * c(0.2126, 0.7152, 0.0722))
+# Machado, Oliveira, and Fernandes (2009) simulation matrices at full
+# severity, applied in linear RGB.
+CVD <- list(
+  deutan = matrix(c(0.367322, 0.860646, -0.227968, 0.280085, 0.672501, 0.047413,
+                    -0.011820, 0.042940, 0.968881), 3, byrow = TRUE),
+  protan = matrix(c(0.152286, 1.052583, -0.204868, 0.114503, 0.786281, 0.099216,
+                    -0.003882, -0.048116, 1.051998), 3, byrow = TRUE),
+  tritan = matrix(c(1.255528, -0.076749, -0.178779, -0.078411, 0.930809, 0.147602,
+                    0.004733, 0.691367, 0.303900), 3, byrow = TRUE))
+
+# Oklab (Ottosson, 2020), where a distance tracks how different two colors
+# look far better than a distance in RGB does.
+oklab <- function(l) {
+  l <- pmin(pmax(l, 0), 1)
+  lms <- matrix(c(0.4122214708, 0.5363325363, 0.0514459929,
+                  0.2119034982, 0.6806995451, 0.1073969566,
+                  0.0883024619, 0.2817188376, 0.6299787005), 3, byrow = TRUE) %*% l
+  lms <- sign(lms) * abs(lms)^(1 / 3)
+  as.numeric(matrix(c(0.2104542553, 0.7936177850, -0.0040720468,
+                      1.9779984951, -2.4285922050, 0.4505937099,
+                      0.0259040371, 0.7827717662, -0.8086757660), 3, byrow = TRUE) %*% lms)
 }
-ratio <- function(a, b) {
-  la <- lum(a); lb <- lum(b)
-  (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+seen <- function(h, sim) {
+  l <- rgb_lin(h)
+  if (!is.null(sim)) l <- as.numeric(CVD[[sim]] %*% l)
+  oklab(l)
 }
+gap <- function(a, b, sim) sqrt(sum((seen(a, sim) - seen(b, sim))^2))
 
-light_base <- block_tokens("body")
-dark_base  <- block_tokens("body.dark")
-
-palettes <- list(
-  standard = list(light = character(0), dark = character(0)),
-  deutan   = list(light = block_tokens("body.cb-deutan"),
-                  dark  = block_tokens("body.dark.cb-deutan")),
-  tritan   = list(light = block_tokens("body.cb-tritan"),
-                  dark  = block_tokens("body.dark.cb-tritan")),
-  mono     = list(light = block_tokens("body.cb-mono"),
-                  dark  = block_tokens("body.dark.cb-mono"))
-)
-
-# Pairs that carry meaning as text or as essential marks. Event colors are
-# audited against both card surfaces because chips and card borders sit on
-# either one. The accent pair is audited per palette because the accent now
-# moves with the palette rather than staying fixed.
 pairs <- list(
-  c("text", "bg"), c("text", "surface"), c("text", "surface2"),
-  c("muted", "bg"), c("muted", "surface"), c("muted", "surface2"),
-  c("accent-ink", "accent"),
-  c("spike", "surface"), c("dip", "surface"),
-  c("run", "surface"), c("shift", "surface"),
-  c("danger", "surface")
-)
+  c("t", "bg"), c("t", "sf"), c("t", "sf2"),
+  c("m", "bg"), c("m", "sf"), c("m", "sf2"),
+  c("spike", "sf"), c("dip", "sf"), c("run", "sf"), c("shift", "sf"),
+  c("spike", "bg"), c("dip", "bg"), c("run", "bg"), c("shift", "bg"),
+  c("line", "sf"), c("good", "sf"), c("warn", "sf"),
+  c("accent", "sf"), c("accent", "sf2"), c("focus", "sf"), c("focus", "sf2"),
+  c("on-accent", "accent"))
+# The event colors fill markers and the accent fills controls, so they are
+# held to the 3 to 1 threshold for graphical objects. Everything else can
+# carry text and is held to 4.5.
+mark_tokens <- c("spike", "dip", "run", "shift", "line", "accent", "focus")
+events <- c("spike", "dip", "run", "shift")
+
+sim_for <- c(standard = NA, deutan = "deutan", protan = "protan",
+             tritan = "tritan", mono = NA)
 
 fails <- 0; checks <- 0
-for (theme in c("light", "dark")) {
-  base <- light_base
-  if (theme == "dark") base[names(dark_base)] <- dark_base
-  for (pn in names(palettes)) {
-    tokens <- base
-    over <- palettes[[pn]][[theme]]
-    if (length(over)) tokens[names(over)] <- over
+for (theme in c("dark", "light")) {
+  for (pal in PALETTE_NAMES) {
+    toks <- palette_tokens(theme, pal)
     for (p in pairs) {
-      if (!(p[1] %in% names(tokens)) || !(p[2] %in% names(tokens))) next
-      r <- ratio(tokens[[p[1]]], tokens[[p[2]]])
+      fg <- toks[[p[1]]]; bg <- toks[[p[2]]]
+      if (is.null(fg) || is.null(bg)) {
+        fails <- fails + 1
+        cat(sprintf("FAIL  %s/%s missing --%s or --%s\n", theme, pal, p[1], p[2]))
+        next
+      }
       checks <- checks + 1
-      tag <- sprintf("%-5s %-8s %-11s on %-9s %5.2f", theme, pn, p[1], p[2], r)
-      if (r < 4.5) { fails <- fails + 1; cat("FAIL ", tag, "\n") }
-      else cat("pass ", tag, "\n")
+      lim <- if (p[1] %in% mark_tokens) 3 else 4.5
+      r <- ratio(fg, bg)
+      if (r < lim) {
+        fails <- fails + 1
+        cat(sprintf("FAIL  %s/%s  --%s on --%s = %.2f (need %.1f)\n", theme, pal, p[1], p[2], r, lim))
+      }
+    }
+    # Every pair of event colors must stay apart for the reader each setting
+    # is for, and for typical vision too. A distance of 0.10 in Oklab is a
+    # difference noticed at a glance. Grays only rests on lightness, so its
+    # grays need only 0.05 between neighbors, with the shapes doing the rest.
+    floor <- if (pal == "mono") 0.05 else 0.10
+    for (sim in unique(c(NA, sim_for[[pal]]))) {
+      s <- if (is.na(sim)) NULL else sim
+      for (pr in utils::combn(events, 2, simplify = FALSE)) {
+        checks <- checks + 1
+        g <- gap(toks[[pr[1]]], toks[[pr[2]]], s)
+        if (g < floor) {
+          fails <- fails + 1
+          cat(sprintf("FAIL  %s/%s  %s and %s only %.3f apart under %s\n", theme, pal, pr[1], pr[2], g,
+                      if (is.na(sim)) "typical vision" else sim))
+        }
+      }
     }
   }
 }
-cat(sprintf("\n%d checks, %d failures\n", checks, fails))
+cat(sprintf("\nContrast and separation: %d checks across 10 combinations, %d failures\n",
+            checks, fails))
 if (fails > 0) quit(status = 1)

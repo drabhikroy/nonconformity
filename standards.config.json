@@ -29,14 +29,27 @@
     ".cff"
   ],
   "exclude": [
-    "LICENSE*",
+    "*.Rproj",
+    "*.min.js",
     "*/LICENSE*",
     "*package-lock.json",
-    "*.min.js",
+    "LICENSE*",
     "renv/*",
-    "*.Rproj"
+    "tests/package.json",
+    "www/fonts/*"
   ],
   "allowed_terms": [
     "robust = TRUE"
+  ],
+  "technical": [
+    {
+      "token": "perspective",
+      "extensions": [
+        ".css"
+      ]
+    }
+  ],
+  "quoted_phrases": [
+    "The influence curve and its role in robust estimation"
   ]
 }

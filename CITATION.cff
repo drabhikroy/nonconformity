@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "Nonconformity: find where operational data breaks its own pattern"
+title: "Nonconformity: find where your data breaks its own pattern"
 message: "If you use this software, please cite it as below."
 type: software
 authors:
@@ -9,17 +9,20 @@ authors:
 repository-code: "https://github.com/drabhikroy/nonconformity"
 abstract: >-
   An open source R Shiny application for reviewing operational time series.
-  Classical, transparent methods learn the ordinary rhythm of a series and
-  point at the moments that break it, with plain language readings for
-  operators and exposed method internals for researchers. An optional
-  language model running on the same machine adds interpretation without
-  changing any number.
+  Classical, transparent methods learn the usual level and rhythm of a series
+  and point to the moments that break it. Each event is checked for agreement
+  across three methods, a chance check rehearses the method on quiet data,
+  and reviewers confirm, expect, or dismiss each event with a note before
+  exporting a report and a script that reruns the analysis. An optional
+  language model running on the same machine can suggest causes and draft
+  summaries without changing any number.
 keywords:
   - anomaly detection
   - time series
+  - change point detection
   - R
   - Shiny
   - program evaluation
 license: PolyForm-Noncommercial-1.0.0
-version: 0.2.2
-date-released: "2026-12-06"
+version: 1.0.0
+date-released: "2026-12-08"

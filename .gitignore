@@ -1,4 +1,4 @@
-# R
+# R session and history
 .Rproj.user/
 .Rhistory
 .RData
@@ -9,16 +9,16 @@
 rsconnect/
 shiny_bookmarks/
 
-# Node, used only by the DOM test harness
+# Node, used only by the browser test suite
 node_modules/
 package-lock.json
 
-# Editors and operating systems
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
-
-# Local scratch
+# Logs and scratch output
 *.log
 /tmp/
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

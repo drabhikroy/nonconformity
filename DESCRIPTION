@@ -1,0 +1,30 @@
+Package: nonconformity
+Title: Review Where a Time Series Breaks Its Own Pattern
+Version: 1.0.0
+Authors@R:
+    person("Abhik", "Roy", role = c("aut", "cre"),
+           comment = c(ORCID = "0000-0002-7085-8964"))
+Description: A Shiny application for reviewing operational time series. It
+    learns the usual level and rhythm of a series with running medians and
+    per position medians placed on a regular grid in calendar time, finds
+    spikes, dips, and sustained stretches by their distance from that level
+    in multiples of the median absolute deviation, and finds lasting level
+    changes by binary segmentation. A rolling z-score and a seasonal
+    decomposition by loess (STL and MSTL) give two further views, used in an
+    agreement check for every event, and a chance check rehearses the method
+    on quiet series that match the data. Reviewers confirm, expect, or
+    dismiss each event with a note and export a report, the events, and an
+    R script that reruns the analysis. All computation is local.
+License: file LICENSE.md
+Encoding: UTF-8
+Depends:
+    R (>= 4.1)
+Imports:
+    bslib,
+    jsonlite,
+    lubridate,
+    shiny
+Suggests:
+    curl,
+    haven,
+    readxl

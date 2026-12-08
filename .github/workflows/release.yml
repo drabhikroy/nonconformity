@@ -1,0 +1,70 @@
+# Drafts a GitHub release whenever a tag matching v1.2.3 is pushed. The notes
+# come from this version's section of CHANGELOG.md, and a zip of the tagged
+# files is attached as nonconformity-1.2.3.zip. Nothing is public until the
+# draft is read and published by hand from the releases page.
+name: Release
+
+on:
+  push:
+    # Only a plain version tag starts a release, so a stray or experimental
+    # tag never produces a draft.
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+# Jobs get read-only access unless one asks for more.
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The gate that needs nothing installed runs again here, so a tag
+      # pushed past a red test run still cannot produce a release.
+      - name: House writing standard
+        run: python3 house-standards/standards.py
+
+      - name: Tag matches the version in the app
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          grep -q "^Version: $VERSION\$" DESCRIPTION
+          grep -q "APP_VERSION <- \"$VERSION\"" R/info.R
+          grep -q "^version: $VERSION\$" CITATION.cff
+
+      - name: Read this version's notes from the changelog
+        id: notes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          # Everything between this version's heading and the next one,
+          # leaving the heading off since the release title carries it.
+          awk -v ver="## [$VERSION]" '
+            index($0, ver) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ ! -s /tmp/release-notes.md ]; then
+            echo "No CHANGELOG.md section found for $VERSION." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Zip the tagged files
+        run: |
+          # The folder inside the zip is named nonconformity so it unpacks to the
+          # same place for every version.
+          git archive --format=zip --prefix=nonconformity/ \
+            -o "nonconformity-${{ steps.notes.outputs.version }}.zip" "$GITHUB_REF_NAME"
+
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          name: "Nonconformity ${{ steps.notes.outputs.version }}"
+          body_path: /tmp/release-notes.md
+          files: nonconformity-${{ steps.notes.outputs.version }}.zip
+          # A draft, so nothing is public until it has been read and
+          # published by hand.
+          draft: true
